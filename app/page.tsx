@@ -507,6 +507,20 @@ export default function Studio() {
     try { await api(`/api/jobs/${jobId}/retry`, { method: "POST" }); setPollKey((k) => k + 1); } catch (e) { alert((e as Error).message); }
   }
 
+  /** After an error: the step that failed, once more. What is finished (download, recognised speech, translated
+   *  lines, voices) is kept. */
+  const failedExport = !!job?.meta && (job.action === "export" || editOnly);
+  const tryAgain = () => {
+    if (!job?.meta) return retryFirstStep();
+    if (!failedExport) return makeVoices();
+    // lines or voices changed since the export failed: those are made first, the export follows
+    if (!editOnly && (edited.size > 0 || voiceSettingsChanged)) { setPendingExport(true); return makeVoices(); }
+    return exportVideo();
+  };
+  const againLabel = failedExport ? "↻ Retry export" : job?.meta ? "↻ Retry Khmer voice" : "↻ Try again";
+  // (the message: projects from before voiceWarning was saved)
+  const voiceWarning = job?.status === "error" ? (job.meta && job.error) || "" : job?.status !== "done" ? "" : job.voiceWarning ?? (job.message.startsWith("No Khmer voice") ? job.message : "");
+
   async function removeJob(id: string) {
     if (!confirm("Delete this project and all its files?")) return;
     try { await api(`/api/jobs/${id}`, { method: "DELETE" }); if (id === jobId) openJob(null); loadHistory(); } catch (e) { alert((e as Error).message); }
@@ -878,9 +892,12 @@ export default function Studio() {
     : <button type="button" className="btn" disabled={busy} onClick={start}>{uploadPct !== null ? `Uploading ${uploadPct}%` : projectMode === "edit" ? "▶ Open in the editor" : "▶ Start dubbing"}</button>;
   else if (working) primary = <button type="button" className="btn" disabled>{Math.round(job.progress * 100)}% · {job.message.slice(0, 38)}</button>;
   else if (job.status === "review") primary = <button type="button" className="btn" onClick={() => makeVoices()}>🗣 Generate Khmer voice</button>;
-  else if (job.status === "error") primary = <button type="button" className="btn" onClick={job.meta ? () => makeVoices() : retryFirstStep}>Try again</button>;
+  else if (job.status === "error") primary = <button type="button" className="btn" onClick={tryAgain} title="Continues where it stopped: finished work is kept">{againLabel}</button>;
   else primary = (
     <>
+      {voiceWarning && !voicesChanged && !editOnly && (
+        <button type="button" className="btn ghost" onClick={() => makeVoices()} title="Makes only the lines that have no Khmer voice yet">↻ Retry failed voices</button>
+      )}
       {voicesChanged && (
         <button type="button" className="btn ghost" onClick={() => makeVoices()} title="Voice changes are applied by themselves in a moment; this does it right now">
           🗣 Applying voice…{edited.size ? ` (${edited.size})` : ""}</button>
@@ -891,7 +908,9 @@ export default function Studio() {
 
   const placeholder = job ? (
     <div className="stage-msg">
-      {job.status === "error" ? <><b>Something went wrong</b><div className="err">{job.error}</div></> : <>
+      {job.status === "error" ? <><b>Something went wrong</b><div className="err">{job.error}</div>
+        <button type="button" className="btn" onClick={tryAgain}>{againLabel}</button>
+        <small className="note">Continues where it stopped – finished work is kept.</small></> : <>
         <b>{job.message || "Working…"}</b>
         <div className="bar"><i style={{ width: `${job.progress * 100}%` }} /></div>
         <small className="note">The video appears here as soon as it is ready.</small></>}
@@ -921,7 +940,7 @@ export default function Studio() {
               <button type="button" className="btn ghost sm" disabled={!hist.current.future.length} onClick={redo} title="Redo (Ctrl+Y)">↷</button>
             </span>
           )}
-          <span className="err">{err || (job?.status === "done" && job.message.startsWith("No Khmer voice") ? job.message : "")}</span>{primary}
+          <span className="err" title={err || voiceWarning}>{err || (voiceWarning.length > 160 ? `${voiceWarning.slice(0, 160)}…` : voiceWarning)}</span>{primary}
         </div>
       </header>
 

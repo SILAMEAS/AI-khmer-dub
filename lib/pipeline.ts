@@ -259,11 +259,16 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const PAUSE = 1.0;     // seconds without words that start a new line
 const STRETCH_PAD = 0.15;
 
-/** Speech stretches (seconds) in a 16 kHz wav, found by Silero VAD; [] when the VAD tool or model is missing. */
+/** Speech stretches (seconds) in a 16 kHz wav, found by Silero VAD; [] when it hears nobody. */
 async function speechStretches(wav: string): Promise<[number, number][]> {
   const exe = path.join(BIN, "whisper", "Release", `whisper-vad-speech-segments${process.platform === "win32" ? ".exe" : ""}`);
   const vad = path.join(MODELS_DIR, VAD_MODEL);
-  if (!fs.existsSync(exe) || !fs.existsSync(vad)) return [];
+  for (const f of [exe, vad]) {
+    // without it the times and the text get much worse, and nobody would know why
+    if (!fs.existsSync(f)) {
+      throw new Error(`${path.basename(f)} is missing (an antivirus may have removed it) - close the app and run start.cmd: it puts it back`);
+    }
+  }
   // relative paths from the wav's folder: see whisper() in transcribe (a Khmer folder name would reach it as "???")
   const cwd = path.dirname(wav);
   const out = (await run(exe, ["-np", "-vm", path.relative(cwd, vad), "-f", path.basename(wav), "-vsd", "300", "-vp", "150",
@@ -337,6 +342,22 @@ function unglue(map: TimeMap, t: number): number {
   return last.o0 + (last.c1 - last.c0);
 }
 
+/**
+ * A word's glued time -> video time. Whisper often starts a word a little early, in the speech before the silence that
+ * was cut out: its two ends then lie minutes apart in the video. Such a word belongs to the stretch most of it is in.
+ */
+function unglueWord(map: TimeMap, from: number, to: number): { a: number; b: number } {
+  const a = unglue(map, from), b = unglue(map, to);
+  if (b - a <= to - from + 0.35) return { a, b };
+  let best = map[0], most = -1;
+  for (const m of map) {
+    const inside = Math.min(to, m.c1) - Math.max(from, m.c0);
+    if (inside >= most) { most = inside; best = m; } // the later one when equal: it starts early, not late
+  }
+  const at = (t: number) => best.o0 + Math.min(Math.max(t, best.c0), best.c1) - best.c0;
+  return { a: at(from), b: at(to) };
+}
+
 type WhisperJson = {
   transcription?: { text: string; offsets: { from: number; to: number }; tokens?: { text: string; offsets: { from: number; to: number } }[] }[];
   result?: { language?: string };
@@ -351,9 +372,10 @@ function toLines(json: WhisperJson, map: TimeMap): RawLine[] {
     // skip empty lines and sound tags like [Music] / (音乐)
     if (!text || /^[\[(（【♪].*[\])）】♪]$/.test(text)) continue;
     const toks = (seg.tokens ?? []).filter((t) => !t.text.startsWith("[_"))
-      .map((t) => ({ text: t.text, a: unglue(map, t.offsets.from / 1000), b: unglue(map, t.offsets.to / 1000) }));
+      .map((t) => ({ text: t.text, ...unglueWord(map, t.offsets.from / 1000, t.offsets.to / 1000) }));
     if (!toks.length) {
-      lines.push({ start: unglue(map, seg.offsets.from / 1000), end: unglue(map, seg.offsets.to / 1000), text, words: [] });
+      const { a, b } = unglueWord(map, seg.offsets.from / 1000, seg.offsets.to / 1000);
+      lines.push({ start: a, end: Math.max(b, a + 0.3), text, words: [] });
       continue;
     }
     const pieces: (typeof toks)[] = [[toks[0]]];
@@ -361,6 +383,11 @@ function toLines(json: WhisperJson, map: TimeMap): RawLine[] {
       const cur = pieces[pieces.length - 1];
       if (t.a - cur[cur.length - 1].b > PAUSE && wordStart(t.text)) pieces.push([t]);
       else cur.push(t);
+    }
+    // one or two characters alone before a pause, the rest of the phrase after it: they belong to the rest
+    if (pieces.length > 1 && pieces[0].length <= 2 && pieces[1].length > pieces[0].length) {
+      const [first, second] = pieces;
+      pieces.splice(0, 2, [...first.map((t) => ({ ...t, a: second[0].a, b: second[0].a })), ...second]);
     }
     // Chinese characters can come split over two tokens (shown as �): then the line's own text is shared out
     // over the pieces by their number of tokens, cut at punctuation nearby when there is some
@@ -454,10 +481,14 @@ const cleanText = (t: string) => String(t).trim().replace(/^["“”「」『』
 /** Whisper often cuts mid-sentence: glue the pieces back so translation and voice sound natural. */
 function glue(lines: RawLine[]): Segment[] {
   const segs: Segment[] = [];
+  // Speech written without any punctuation (often so for Chinese) never shows where a sentence ends: joined up to
+  // 15 s, whole conversations became one line, its subtitle there long before the voice said it. Shorter lines then.
+  const marked = lines.filter((l) => /[.?!。？！…]$/.test(l.text)).length > lines.length * 0.1;
+  const [gap, longest] = marked ? [0.6, 15] : [0.3, 6];
   for (const l of lines) {
     const prev = segs[segs.length - 1];
-    if (prev && !/[.?!。？！…]$/.test(prev.text) && l.start - prev.end < 0.6
-        && l.end - prev.start < 15) {
+    if (prev && !/[.?!。？！…]$/.test(prev.text) && l.start - prev.end < gap
+        && l.end - prev.start < longest) {
       prev.text += (/[一-鿿]$/.test(prev.text) ? "" : " ") + l.text;
       prev.end = l.end;
     } else {
@@ -469,27 +500,28 @@ function glue(lines: RawLine[]): Segment[] {
 
 // ---------------------------------------------------------------- stage 3: translate
 
-// Google blocks Node's HTTP client on the "gtx" endpoint (HTTP 429) but not on the
-// Chrome-extension one, so that is tried first. Both keep line breaks.
-const ENDPOINTS = [
+// Google blocks Node's HTTP client on the "gtx" client (HTTP 429) but not on the Chrome-extension one. The same
+// service answers at three addresses: when one is blocked or limited on a network, the next is tried.
+// All keep line breaks. (scripts/check.mjs tests the same addresses at the end of setup.)
+const ENDPOINTS = ["clients5.google.com", "translate.googleapis.com", "translate.google.com"].map((host) =>
   async (text: string, src: string) => {
-    const res = await fetch(`https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=${src}&tl=km`, {
-      method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
-      body: new URLSearchParams({ q: text }) });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    // sl=auto answers [[text, detectedLang]], a fixed source answers [text]
-    return String(Array.isArray(data[0]) ? data[0][0] : data[0]);
-  },
-  async (text: string, src: string) => {
-    const res = await fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=${src}&tl=km&dt=t`, {
-      method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
-      body: new URLSearchParams({ q: text }) });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    return (data[0] as [string][]).map((p) => p[0]).join("");
-  },
-];
+    try {
+      const res = await fetch(`https://${host}/translate_a/t?client=dict-chrome-ex&sl=${src}&tl=km`, {
+        method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+        body: new URLSearchParams({ q: text }), signal: AbortSignal.timeout(30_000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      // sl=auto answers [[text, detectedLang]], a fixed source answers [text]
+      return String(Array.isArray(data[0]) ? data[0][0] : data[0]);
+    } catch (e) { throw new Error(`${host}: ${reasonOf(e)}`); }
+  });
+
+/** An error in words, with what is behind it (fetch only says "fetch failed"; the reason is in its cause). */
+function reasonOf(e: unknown): string {
+  if (!(e instanceof Error)) return String(e);
+  return e.cause instanceof Error && e.cause.message && !e.message.includes(e.cause.message)
+    ? `${e.message} (${e.cause.message})` : e.message;
+}
 
 /** Text that has words but no Khmer letter: the translator handed it back as it was. */
 const notKhmer = (s: string) => !/[ក-៿]/.test(s) && /\p{L}/u.test(s);
@@ -514,7 +546,8 @@ async function googleTranslate(text: string, src: string, strict = false): Promi
   throw new Error(`Translation failed: ${lastErr instanceof Error ? lastErr.message : lastErr}`);
 }
 
-async function translate(segs: Segment[], srcLang: string, report: Report) {
+/** `saved` is called after each batch, so a retry only has the rest to translate. */
+async function translate(segs: Segment[], srcLang: string, report: Report, saved: () => void) {
   const src = srcLang === "zh" ? "zh-CN" : srcLang === "en" ? "en" : "auto";
   // glossary: its words are put in Khmer before translating (the translator leaves Khmer as it is) and once more
   // after (Khmer words the translator gets wrong)
@@ -524,6 +557,7 @@ async function translate(segs: Segment[], srcLang: string, report: Report) {
   const chunks: number[][] = [];
   let cur: number[] = [], size = 0;
   segs.forEach((s, i) => {
+    if (s.km) return; // translated before the last try failed
     const len = s.text.length + 1;
     if (cur.length && size + len > 4500) { chunks.push(cur); cur = []; size = 0; }
     cur.push(i); size += len;
@@ -545,13 +579,14 @@ async function translate(segs: Segment[], srcLang: string, report: Report) {
     await put(idx.slice(half));
   };
 
-  let done = 0;
+  let done = segs.filter((s) => s.km).length;
   for (const chunk of chunks) {
     await put(chunk);
     // lines handed back untranslated (no Khmer in them): once more on their own
     for (const i of chunk) if (notKhmer(segs[i].km)) segs[i].km = await googleTranslate(source(segs[i]), src, true);
     if (glossary.length) for (const i of chunk) segs[i].km = applyGlossary(segs[i].km, glossary);
     done += chunk.length;
+    saved();
     report("translate", done / segs.length, `Translating to Khmer ${done}/${segs.length}`);
   }
 }
@@ -592,11 +627,29 @@ export async function prepare(jd: string, opts: Opts, report: Report): Promise<M
   }
 }
 
+/**
+ * The recognised speech (and what is translated of it), kept until the first step is finished: listening to a film
+ * takes many minutes, and a translation that failed must not make a retry do it again.
+ */
+type Heard = { language: string; captions?: string; segs: Segment[] };
+const heardFile = (jd: string) => path.join(jd, "heard.json");
+function saveHeard(jd: string, h: Heard) { // whole or not at all
+  fs.writeFileSync(heardFile(jd) + ".tmp", JSON.stringify(h), "utf8");
+  fs.renameSync(heardFile(jd) + ".tmp", heardFile(jd));
+}
+function loadHeard(jd: string): Heard | null {
+  try {
+    const h = JSON.parse(fs.readFileSync(heardFile(jd), "utf8")) as Heard;
+    return h.segs?.length ? h : null;
+  } catch { return null; }
+}
+
 async function prepareSound(jd: string, opts: Opts, report: Report, src: string, title: string,
                             pending: Awaited<ReturnType<typeof download>> | undefined): Promise<Meta> {
   // subtitles the video already has are used as they are: nothing to listen to (much faster than Whisper)
-  if (!editOnly(opts)) report("transcribe", 0, "Looking for subtitles in the video");
-  const captions = editOnly(opts) ? null : await findCaptions(src, jd, opts.sourceLang, opts.trim)
+  const before = editOnly(opts) ? null : loadHeard(jd); // recognised before the last try failed
+  if (!editOnly(opts) && !before) report("transcribe", 0, "Looking for subtitles in the video");
+  const captions = editOnly(opts) || before ? null : await findCaptions(src, jd, opts.sourceLang, opts.trim)
     .catch((e) => { console.error(e); return null; });
 
   // only the sound came so far: cut that now, the picture once it is there
@@ -623,23 +676,32 @@ async function prepareSound(jd: string, opts: Opts, report: Report, src: string,
     return picture({ input: path.basename(src), title, duration, language: "", segments: 0 });
   }
 
+  let heard = before;
+  if (heard) report("transcribe", 1, `Using the ${heard.segs.length} lines recognised before`);
+  else {
   // (removing the original voices from the music doesn't hold this up: the editor does it in the background)
   if (captions) report("transcribe", 1, `Using ${captions.from} (${captions.lines.length} lines)`);
   const { lines, language } = captions
     ? { lines: captions.lines.map((c): RawLine => ({ ...c, words: [] })), language: captions.language }
     : await transcribe(wav, jd, opts.sourceLang, opts.quality, report);
   if (!lines.length) throw new Error("No speech was detected in this video");
+  const glued = glue(lines);
+  await analyzeSpeakers(jd, glued, report);
+  heard = { language, segs: glued, ...(captions && { captions: captions.from }) };
+  saveHeard(jd, heard);
+  }
+  const { segs } = heard, all = heard;
   const meta: Meta = {
-    input: path.basename(src), title, duration, language, segments: 0, ...(captions && { captions: captions.from }),
+    input: path.basename(src), title, duration, language: heard.language, segments: segs.length,
+    ...(heard.captions && { captions: heard.captions }),
   };
-  const segs = glue(lines);
-  meta.segments = segs.length;
-  await analyzeSpeakers(jd, segs, report);
-  await translate(segs, language, report);
+  await translate(segs, heard.language, report, () => saveHeard(jd, all));
   saveSegments(jd, segs);
   writeSrt(path.join(jd, "original.srt"), segs.map((s) => [s.start, s.end, s.text]));
   writeSubs(jd, segs.map((s) => [s.start, s.end, s.km, s.text]));
-  return picture(meta); // the picture of a link came down meanwhile (or is nearly there)
+  const ready = await picture(meta); // the picture of a link came down meanwhile (or is nearly there)
+  await fsp.rm(heardFile(jd), { force: true });
+  return ready;
 }
 
 /** The chosen part of a link's sound, while its picture is still downloading (cut() does the picture later). */
@@ -700,6 +762,15 @@ async function newTts(voice: Voice): Promise<MsEdgeTTS> {
   return tts;
 }
 
+/**
+ * Microsoft's voice service closes the connection without any sound for a good part of the requests (measured: up to
+ * half of them, whatever the number at once), and accepts the same line a moment later. With only 4 tries some lines
+ * of every long video stayed without a voice.
+ */
+const refused = (reason: string) => /Stream closed before|sent no sound/.test(reason);
+const SAY_TRIES = 14;
+const NUDGE = [[0, 0], [1, 0], [0, 2], [2, 0], [0, -2]]; // speed (%), pitch (Hz)
+
 /** SSML pitch offset (Hz) that moves the AI voice part of the way toward the speaker's own pitch. */
 function pitchOffset(voice: Voice, speakerF0: number): number {
   const { f0, perHz } = VOICE_PITCH[voice];
@@ -716,7 +787,7 @@ const lineVoice = (s: Segment, choice: VoiceChoice): Voice => (choice === "auto"
  * Khmer voice for every line. A line made before with the same text, voice, speed and pitch is kept
  * (tts/<i>.key remembers what it was made from), so after editing a few lines only those are made again.
  */
-async function ttsAll(segs: Segment[], opts: Opts, duration: number, dir: string, report: Report): Promise<number[]> {
+async function ttsAll(segs: Segment[], opts: Opts, duration: number, dir: string, report: Report): Promise<{ failed: number[]; reason: string }> {
   await fsp.mkdir(dir, { recursive: true });
   const all = segs.map((s, i) => {
     const voice = lineVoice(s, opts.voice);
@@ -736,23 +807,35 @@ async function ttsAll(segs: Segment[], opts: Opts, duration: number, dir: string
   if (kept) report("tts", 0, `Keeping ${kept} Khmer lines already made`);
   let next = 0, done = 0;
   const failed: number[] = [];
+  let reason = ""; // why the voice service last failed
+  // Many lines in a row failed (at the start: the first 3): the service can't be reached, and trying hundreds more
+  // would only take long. The lines made so far stay, and a retry makes the others.
+  let streak = 0, made = 0;
+  const dead = () => !!reason && !refused(reason) && streak >= Math.min(kept + made ? 12 : 3, items.length);
 
   const worker = async () => {
     const conns = new Map<Voice, MsEdgeTTS>();
     const conn = async (v: Voice) => conns.get(v) ?? conns.set(v, await newTts(v)).get(v)!;
     const say = async (v: Voice, text: string, rate: number, pitch: number) => {
-      for (let attempt = 0; ; attempt++) {
+      if (!/[\p{L}\p{N}]/u.test(text)) return null; // nothing to say in it
+      let offline = 0;
+      for (let attempt = 0; attempt < SAY_TRIES; attempt++) {
+        // The same request can be refused again and again; a slightly different one (not audible) then goes through.
+        const [dr, dp] = attempt < 3 ? [0, 0] : NUDGE[attempt % NUDGE.length];
         try {
-          const mp3 = await synth(await conn(v), text, rate, pitch);
+          const mp3 = await synth(await conn(v), text, rate + dr, pitch + dp);
           if (mp3.length) return mp3;
-        } catch { /* reconnect and retry below */ }
+          reason = "The voice service sent no sound";
+        } catch (e) { reason = reasonOf(e); } // reconnect and retry below
         conns.get(v)?.close();
         conns.delete(v);
-        if (attempt === 3) return null;
-        await sleep(2000 * (attempt + 1));
+        if (refused(reason)) { await sleep(300); continue; } // the service answers, only not this time: ask again
+        if (++offline === 4) return null;
+        await sleep(2000 * offline);
       }
+      return null;
     };
-    while (next < items.length) {
+    while (next < items.length && !dead()) {
       const { i, text, voice, slot, pitch, key } = items[next++];
       const file = path.join(dir, `${i}.mp3`);
       // the old voice of this line goes first: it no longer matches the text
@@ -772,14 +855,22 @@ async function ttsAll(segs: Segment[], opts: Opts, duration: number, dir: string
           if (mp3) await fsp.writeFile(file, mp3);
         }
         await fsp.writeFile(keyFile(i), key, "utf8");
-      } else failed.push(i);
+        made++; streak = 0;
+      } else { failed.push(i); streak++; }
       report("tts", ++done / items.length, `Generating Khmer voice ${done}/${items.length}`);
     }
     for (const c of conns.values()) c.close();
   };
   // the voices come from Microsoft's servers: more requests at once mostly means less waiting
   await Promise.all(Array.from({ length: Math.min(12, items.length) }, worker));
-  return failed.sort((a, b) => a - b);
+  for (const x of items.slice(next)) failed.push(x.i); // not tried any more
+  if (items.length && !kept && !made && dead()) {
+    throw new Error(`The Khmer voice service (Microsoft) could not be used: ${reason}. `
+      + (/\b403\b/.test(reason)
+        ? "Microsoft refuses this version of the app's voice library: close the app and run start.cmd, which updates it."
+        : "Check the internet connection. To test it, run: npm run check"));
+  }
+  return { failed: failed.sort((a, b) => a - b), reason };
 }
 
 export async function voicePreview(voice: Voice, rate: number, out: string) {
@@ -1446,12 +1537,13 @@ export async function dub(jd: string, opts: Opts, meta: Meta, report: Report): P
     saveSegments(jd, segs);
   }
   const ttsDir = path.join(jd, "tts");
-  const failed = await ttsAll(segs, opts, meta.duration, ttsDir, report);
+  const { failed, reason } = await ttsAll(segs, opts, meta.duration, ttsDir, report);
   // the voices apart from the music are made in the background (the editor asks for them), not here
   await layers(jd, segs, opts, meta, report, false);
   if (failed.length) {
-    return `No Khmer voice for line${failed.length > 1 ? "s" : ""} ${failed.map((i) => i + 1).join(", ")} `
-      + "(no internet, or nothing to say in it) - edit it or try Update voices again";
+    const shown = failed.slice(0, 6).map((i) => i + 1).join(", ");
+    return `No Khmer voice for ${failed.length > 6 ? `${failed.length} lines (${shown}, ...)` : `line${failed.length > 1 ? "s" : ""} ${shown}`}`
+      + `: ${reason || "nothing to say in it"}`;
   }
 }
 

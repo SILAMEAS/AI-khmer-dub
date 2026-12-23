@@ -316,8 +316,14 @@ step("Speech recognition (whisper.cpp) and video downloader (yt-dlp)");
 fs.mkdirSync(bin, { recursive: true });
 const whisperDir = path.join(bin, "whisper");
 const whisperCli = path.join(whisperDir, "Release", "whisper-cli.exe"); // where lib/tools.ts looks for it
-if (fs.existsSync(whisperDir) && !healthy(whisperCli, ["--help"])) {
-  console.log("  whisper.cpp is missing or does not start - downloading it again");
+// Every file the app needs of it. whisper-cli starting is not enough: with the speech finder gone the app recognised
+// far worse, and without the ggml-cpu file for its processor another PC recognises nothing (an antivirus can take
+// single files away).
+const WHISPER_FILES = ["whisper-cli.exe", "whisper-vad-speech-segments.exe", "whisper.dll", "ggml.dll", "ggml-base.dll",
+  ...["alderlake", "cannonlake", "cascadelake", "haswell", "icelake", "sandybridge", "skylakex", "sse42", "x64"].map((c) => `ggml-cpu-${c}.dll`)];
+const whisperMissing = () => WHISPER_FILES.filter((f) => !fs.existsSync(path.join(path.dirname(whisperCli), f)));
+if (fs.existsSync(whisperDir) && (whisperMissing().length || !healthy(whisperCli, ["--help"]))) {
+  console.log(`  whisper.cpp is not complete or does not start - downloading it again ${whisperMissing().join(", ")}`);
   fs.rmSync(whisperDir, { recursive: true, force: true });
 }
 // The build this app was tested with: every PC gets the same one (a newer one may need other files, or behave
@@ -354,6 +360,10 @@ for (const f of fs.readdirSync(path.dirname(whisperCli))) {
 if (!healthy(whisperCli, ["--help"])) {
   fs.rmSync(whisperDir, { recursive: true, force: true });
   fail("whisper.cpp needs a file that was removed - run start.cmd again (it is downloaded again).");
+}
+if (whisperMissing().length) {
+  fail(`Files of the speech recognition are missing right after installing it: ${whisperMissing().join(", ")}.\n`
+    + `  An antivirus program probably removed them: allow the folder ${root} in it, then run start.cmd again.`);
 }
 dropIfBroken(path.join(bin, "yt-dlp.exe"), ["--version"], "yt-dlp");
 dropIfBroken(path.join(bin, "deno.exe"), ["--version"], "Deno");
@@ -692,6 +702,24 @@ else {
   ok("built");
 }
 
+// The Khmer text and voices come from online services: say now when this PC can't use them, not in the middle of
+// a video. Only a warning: the internet may be back later, and there is nothing to install that would fix it.
+console.log("\nChecking the online services (Khmer text and voice)");
+let servicesOk = true;
+try {
+  execFileSync(process.execPath, [path.join(root, "scripts", "check.mjs")], { cwd: root, stdio: "inherit", timeout: 90_000 });
+} catch {
+  servicesOk = false;
+  console.warn("  ! Dubbing will not work on this PC until the services marked with ✗ do. Check the internet connection,");
+  console.warn("    VPN and firewall, then try again with: npm run check");
+}
+
+// once more at the end: an antivirus takes files away a while after they were installed
+if (whisperMissing().length) {
+  fail(`Files of the speech recognition were removed during setup: ${whisperMissing().join(", ")}.\n`
+    + `  An antivirus program probably did it: allow the folder ${root} in it, then run start.cmd again.`);
+}
+
 // start.ps1 runs setup again only when this fingerprint no longer matches (installer or packages changed)
 // (line endings ignored: git may check the same file out with CRLF or LF; and a byte-order mark, which
 // start.ps1's reading drops - an editor may save one)
@@ -706,5 +734,5 @@ if (!incomplete) {
 
 console.log(`
 Setup complete${incomplete ? " (some parts could not be updated - setup tries again next time)" : ""}.
-  Start the app:  start.cmd   ->  http://127.0.0.1:5000
+${servicesOk ? "" : "  ! An online service could not be used - see above.\n"}  Start the app:  start.cmd   ->  http://127.0.0.1:5000
 ${wantSeparation ? "" : "  Removing the original voices was left out (--no-separation); add it later with: npm run setup\n"}`);

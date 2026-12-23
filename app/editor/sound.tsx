@@ -168,9 +168,17 @@ export function useLiveAudio(p: EngineIn) {
         const el = ch[key]?.el;
         if (!el) continue;
         const want = key === "bgm" && el.duration ? t % el.duration : t;
-        if (key !== "bgm" && el.playbackRate !== v.playbackRate) el.playbackRate = v.playbackRate; // the video's speed
+        const behind = want - el.currentTime;
+        if (key !== "bgm") {
+          // the video's speed; a little faster or slower while the track is behind or ahead, until it is in step again
+          // (a jump would be heard, and left alone the delay stayed: the voice came after its subtitle)
+          const nudging = Math.abs(el.playbackRate / v.playbackRate - 1) > 0.001;
+          const off = !v.paused && Math.abs(behind) > (nudging ? 0.015 : 0.04);
+          const rate = v.playbackRate * (off ? 1 + Math.sign(behind) * (Math.abs(behind) > 0.1 ? 0.08 : 0.04) : 1);
+          if (Math.abs(el.playbackRate - rate) > 0.001) el.playbackRate = rate;
+        }
         if (v.paused || !enabled) { if (!el.paused) el.pause(); continue; }
-        if (Math.abs(el.currentTime - want) > 0.25) el.currentTime = want;
+        if (Math.abs(behind) > 0.25 && !el.seeking) el.currentTime = want; // (a jump under way is not started again)
         if (el.paused) el.play().catch(() => {});
       }
       if (!v.paused) raf = requestAnimationFrame(tick);

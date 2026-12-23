@@ -49,6 +49,8 @@ export type Job = {
   tracks?: { voice: boolean; vocals: boolean; output: boolean; shapes?: string[]; thumbnail?: boolean };
   task?: { name: "separate"; progress: number; message: string }; // runs in the background, the editor stays usable
   taskError?: string;
+  action?: "prepare" | "voices" | "export"; // what it did last
+  voiceWarning?: string; // lines without a Khmer voice
 };
 
 export const clock = (t: number, tenths = false) => {

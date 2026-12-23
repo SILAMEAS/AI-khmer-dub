@@ -127,7 +127,14 @@ $fingerprint = (@("scripts\setup.mjs", "package-lock.json") | ForEach-Object {
 }) -join ""
 $done = $null
 if (Test-Path -LiteralPath $marker) { try { $done = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json } catch { } }
-if (-not $done -or $done.fingerprint -ne $fingerprint -or $extraArgs.Count) {
+# Installed files that are gone since (e.g. removed by an antivirus): setup puts them back
+$whisper = "bin\whisper\Release"
+$needed = @("bin\ffmpeg.exe", "bin\ffprobe.exe", "bin\yt-dlp.exe", "models\ggml-silero-v5.1.2.bin", "$whisper\whisper-cli.exe",
+  "$whisper\whisper-vad-speech-segments.exe", "$whisper\whisper.dll", "$whisper\ggml.dll", "$whisper\ggml-base.dll") +
+  @("alderlake", "cannonlake", "cascadelake", "haswell", "icelake", "sandybridge", "skylakex", "sse42", "x64" | ForEach-Object { "$whisper\ggml-cpu-$_.dll" })
+$gone = @($needed | Where-Object { -not (Test-Path -LiteralPath $_) })
+if ($done -and $gone.Count) { Write-Host "Files of the app are missing - repairing: $($gone -join ', ')" -ForegroundColor Yellow }
+if (-not $done -or $done.fingerprint -ne $fingerprint -or $extraArgs.Count -or $gone.Count) {
   $setupArgs = @()
   if ($done -and $done.args) { $setupArgs = @($done.args) }  # keep earlier choices such as --no-separation
   $setupArgs = @($setupArgs + $extraArgs | Select-Object -Unique)

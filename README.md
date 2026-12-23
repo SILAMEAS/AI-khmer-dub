@@ -35,6 +35,8 @@ Upload a Chinese or English video (or paste a link) and get back:
 
 ## Quick start (Windows 10/11)
 
+New PC? [setup.md](setup.md) has every step in order.
+
 ### Step 1 – Get the code (once)
 
 Open **PowerShell**, go to the drive with the most free space (the app downloads ~5 GB into its own folder,
@@ -169,6 +171,7 @@ npm run setup -- --clean        # reinstall all programs and packages from scrat
 | Downloads fail at work or school (a proxy) | `start.cmd` uses the proxy Windows is set to (also an automatic "PAC" script) for everything. A proxy that needs a password: set it yourself first, `$env:HTTPS_PROXY = "http://user:password@proxy:8080"`, then `.\start.cmd`. The proxy in the app's network settings is used too (a `socks5://` one only for video links) |
 | `This PC has an ARM processor with Windows 10` | the programs are made for x64 PCs; Windows 11 on ARM runs them, Windows 10 on ARM cannot |
 | `Setup is already running in another window` | `start.cmd` was opened twice during the install: wait for the first window to finish |
+| No Khmer text or no Khmer voice | run `npm run check`: it tests Google's translator and Microsoft's Khmer voices from this PC and says why one fails. `403` for the voices: Microsoft changed its access - `git pull`, close the app, run `start.cmd` (or update `msedge-tts`) |
 | Anything else that keeps failing | `npm run setup -- --clean`, then `start.cmd` – reinstalls everything except the big model downloads |
 | A download of ffmpeg, Python or Node.js failed | check the internet connection and run `start.cmd` again; or put `ffmpeg.exe` + `ffprobe.exe` into `bin\`, or set `$env:PYTHON` to a Python 3.12 |
 | `running scripts is disabled on this system` | you ran `start.ps1` directly – use `start.cmd` instead |

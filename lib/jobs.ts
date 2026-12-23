@@ -18,6 +18,8 @@ export type Job = {
   // a background task that leaves the job as it is (the editor stays usable), e.g. separating voices from music
   task?: { name: "separate"; progress: number; message: string };
   taskError?: string;
+  action?: "prepare" | "voices" | "export"; // what it did last: "Try again" does that once more
+  voiceWarning?: string; // some lines have no Khmer voice: the editor offers to make only those
   timings?: Record<string, number>; // seconds spent per stage
 };
 
@@ -88,6 +90,8 @@ function fail(job: Job, e: unknown) {
 async function autoExport(job: Job, report: ReturnType<typeof reporter>) {
   if (!job.opts.autoExport) return;
   job.opts.autoExport = false;
+  job.action = "export";
+  save(job);
   await remix(jobDir(job.id), job.opts, job.meta!, report);
   report("done", 1, "Done");
   job.exported = job.version;
@@ -97,10 +101,11 @@ async function autoExport(job: Job, report: ReturnType<typeof reporter>) {
 
 async function runDub(job: Job) {
   try {
-    Object.assign(job, { status: "running", error: undefined });
+    Object.assign(job, { status: "running", error: undefined, action: "voices" });
     save(job);
     const report = reporter(job);
     const warning = await dub(jobDir(job.id), job.opts, job.meta!, report);
+    job.voiceWarning = warning;
     report("done", 1, "Done"); // closes the last stage's timing
     job.version = (job.version ?? 0) + 1;
     await autoExport(job, report);
@@ -146,6 +151,7 @@ function waiting(job: Job) {
 const enqueue = (fn: () => Promise<void>) => { store.queue = store.queue.then(fn, fn); };
 
 export function startJob(job: Job) {
+  job.action = "prepare";
   jobs.set(job.id, job);
   save(job);
   enqueue(() => runPrepare(job));
@@ -162,7 +168,7 @@ export function retryPrepare(job: Job) {
  * With `sound`, the Khmer lines already made are also mixed again (new sound levels).
  */
 export function startRender(job: Job, sound = false) {
-  Object.assign(job, { status: "queued", stage: "queued", progress: 0, message: waiting(job), error: undefined });
+  Object.assign(job, { action: "export", status: "queued", stage: "queued", progress: 0, message: waiting(job), error: undefined });
   save(job);
   enqueue(async () => {
     try {
@@ -198,7 +204,7 @@ export function startSeparate(job: Job) {
 }
 
 export function startDub(job: Job) {
-  Object.assign(job, { status: "queued", stage: "queued", progress: 0, message: waiting(job), error: undefined });
+  Object.assign(job, { action: "voices", status: "queued", stage: "queued", progress: 0, message: waiting(job), error: undefined });
   save(job);
   enqueue(() => runDub(job));
 }
