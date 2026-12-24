@@ -39,7 +39,7 @@ New PC? [setup.md](setup.md) has every step in order.
 
 ### Step 1 – Get the code (once)
 
-Open **PowerShell**, go to the drive with the most free space (the app downloads ~5 GB into its own folder,
+Open **PowerShell**, go to the drive with the most free space (the app downloads ~7 GB into its own folder,
 never onto drive C:), and clone the project:
 
 ```powershell
@@ -130,6 +130,7 @@ It is a `.cmd` file on purpose: new Windows PCs block PowerShell scripts (`.ps1`
 |   | Python environment | a private environment just for this app | `py/venv/` | – |
 | 6 | Voice separation packages | PyTorch (CPU) 2.14.1, Demucs 4.1.0, OpenVINO 2026.4.1 – **exact tested versions**; packages left from older versions of the app are uninstalled | `py/venv/` | ~1 GB |
 |   | **OpenCL** (Windows x64) | Khronos' current `OpenCL.dll`, used only by the voice separation: with the old one many PCs have in Windows, the Intel graphics are not found and the slower CPU does the work. Nothing in Windows is changed | `py/opencl/` | < 1 MB |
+|   | **Fast speech recognition** | the same Whisper `large-v3-turbo` in two halves: listening on Intel's OpenVINO, words on faster-whisper 1.2.1 – twice as fast as whisper.cpp, which takes over when this can't be installed or fails | `py/listen/`, `models/listen/` | ~2.4 GB |
 |   | Separation models | MDX-Net Kim Vocal 2 + Demucs (voices apart from the music) | `models/` | ~0.2 GB |
 | 7 | **Duplicates** | removes older versions of a model, second copies and anything the app does not use: other `ggml-*.bin` files, old voice-model versions, Node packages not in `package-lock.json`, a second version of a Python package, OpenVINO's compiled model after an OpenVINO upgrade, the portable Node.js once the PC's own is new enough | – | frees space |
 | 8 | Build | `npm run build` | `.next/` | small |
@@ -155,7 +156,7 @@ up to date takes about half a minute and works offline.
 
 ```powershell
 npm run setup                   # everything (recommended)
-npm run setup -- --no-separation   # no Python, ~3 GB less: the original voices can only be lowered, not removed
+npm run setup -- --no-separation   # no Python, ~5 GB less: the original voices can only be lowered, not removed, and speech recognition takes twice as long
 npm run setup -- --all          # also the medium + small Whisper models (faster, less accurate recognition)
 npm run setup -- --no-build     # skip the build at the end
 npm run setup -- --clean        # reinstall all programs and packages from scratch (keeps the downloaded models)
@@ -249,7 +250,7 @@ Without an NVIDIA graphics card everything runs on the processor. On a 12-core P
 
 | Voice | Speed |
 |---|---|
-| 🎭 Auto / 👦 Boy / 👧 Girl | ~1 minute for a 5-minute video (speech recognition alone takes ~40–60 s of that) |
+| 🎭 Auto / 👦 Boy / 👧 Girl | ~1 minute for a 5-minute video (a 99-minute film: speech recognition took 5 minutes, 12 with whisper.cpp) |
 | Editing (subtitles, logo, effects, sound) | instant – shown live in the player |
 | Update voices after editing lines | a few seconds: only the edited lines |
 | Export | measured ~35 s for a 1:47 video with burned-in subtitles (the picture is encoded again); faster when nothing on the picture changes |
@@ -268,7 +269,7 @@ Start with a short clip to try it.
 |---|---|
 | Download link | `bin/yt-dlp.exe` + `bin/deno.exe` (YouTube, Facebook, TikTok, Bilibili, Douyin … up to 1080p), with the site's own subtitles – see [Video links](#video-links) |
 | Subtitles already there | an English / Chinese subtitle track in the file, or the uploader's subtitles on the site, are used instead of Whisper (`lib/captions.ts`) |
-| Speech → text | whisper.cpp + `large-v3-turbo` (or medium / small). Silero VAD finds where people speak (on the voices separated from the music when possible); the speech is glued together, recognised, and every word is put back at its real time – a new line at every pause; speech that came back empty is listened to again |
+| Speech → text | `large-v3-turbo` on OpenVINO + faster-whisper (`scripts/listen.py`), or whisper.cpp when that is not installed (and for medium / small). Silero VAD finds where people speak (on the voices separated from the music when possible); the speech is glued together, recognised, and every word is put back at its real time – a new line at every pause; speech that came back empty is listened to again |
 | Who speaks (AI voices) | pitch of each line (YIN, `lib/voice.ts`) → boy or girl voice |
 | Voices apart from the music | MDX-Net Kim Vocal 2 (OpenVINO, on the Intel graphics; on the CPU when there are none), Demucs when that is missing – in the background, so the original voices can be removed (`scripts/separate.py`, `lib/stems.ts`) |
 | Translate → Khmer | Google Translate, sent in batches so lines keep their context |

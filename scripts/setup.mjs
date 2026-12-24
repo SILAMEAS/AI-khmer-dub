@@ -1,7 +1,8 @@
 // Installs everything the app needs, in one go. Safe to run again: finished steps are skipped.
 //
 //   npm run setup                       everything, incl. removing the original voices from the music
-//   npm run setup -- --no-separation    without it (no Python, ~3 GB less): the original voices can only be lowered
+//   npm run setup -- --no-separation    without it (no Python, ~5 GB less): the original voices can only be lowered,
+//                                       and speech recognition takes twice as long
 //   npm run setup -- --all              also the medium + small Whisper models
 //   npm run setup -- --no-build         don't build the app at the end
 //   npm run setup -- --clean            reinstall programs and packages from scratch (keeps the downloaded models)
@@ -165,7 +166,7 @@ ok(`Node.js ${process.version}`);
 try {
   const s = fs.statfsSync(root);
   const freeGb = (s.bavail * s.bsize) / 1e9;
-  const needGb = wantSeparation ? 6 : 3;
+  const needGb = wantSeparation ? 9 : 3;
   const drive = path.parse(root).root;
   if (freeGb < needGb) console.warn(`  ! Only ${freeGb.toFixed(1)} GB free on ${drive} - about ${needGb} GB is needed`);
   else ok(`${freeGb.toFixed(0)} GB free on ${drive} (everything is installed inside ${root})`);
@@ -614,6 +615,49 @@ if (wantSeparation) {
       for (const p of [zip, out]) fs.rmSync(p, { recursive: true, force: true });
     }
   }
+  // Fast speech recognition (scripts/listen.py): twice as fast as whisper.cpp, which does the work without it. Its
+  // packages have a folder of their own, so nothing it needs can get in the way of the voice separation.
+  if (!sepBroken) {
+    const PKGS = ["faster-whisper==1.2.1", "ctranslate2==4.9.4", "av==19.1.0", "tokenizers==0.23.3"];
+    const words = "https://huggingface.co/dropbox-dash/faster-whisper-large-v3-turbo/resolve/0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf";
+    const encoder = "https://huggingface.co/OpenVINO/whisper-large-v3-turbo-int8-ov/resolve/b568445dd5dc8c695bde596f8acbb4694fd6ba64";
+    const FILES = [ // address, name, sha256
+      [words, "config.json", "b0253ea6c0d3bea6b1e19e91a02acfd3b53f4467362efcb5a3e6b16c9b3a9b7e"],
+      [words, "preprocessor_config.json", "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711"],
+      [words, "tokenizer.json", "297b13372ac43916285644fb9687add3cc62ee2a1adb60da3dc25cc94c1871fd"],
+      [words, "vocabulary.json", "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1"],
+      [words, "model.bin", "e76620f83d5f5b69efd3d87e3dc180c1bd21df9fbebacfd4335e5e1efcc018da"],
+      [encoder, "openvino_encoder_model.xml", "60713d4ed3a8ac8ee020e11c4737ec276d14cabc6a082537bddf2c00ba6ce070"],
+      [encoder, "openvino_encoder_model.bin", "0590a8f35f96d57801c55990028d917821ac721026e34b7f3f59d7561fc908e6"],
+    ];
+    const dir = path.join(models, "listen"), pkgs = path.join(py, "listen"), ready = path.join(dir, ".ready");
+    const mark = JSON.stringify([PKGS, FILES.map((f) => f[2])]);
+    const works = () => tryRun(venvPy, [path.join(root, "scripts", "listen.py"), "check", "-", "-"]) === "ok";
+    if (fs.existsSync(ready) && fs.readFileSync(ready, "utf8") === mark && works()) ok("fast speech recognition already installed");
+    else {
+      fs.rmSync(ready, { force: true }); // the app uses whisper.cpp until all of it is there
+      let got = false;
+      try {
+        console.log("  Fast speech recognition (~2.3 GB, takes a while the first time)...");
+        const sum = async (f) => { const h = createHash("sha256"); await pipeline(fs.createReadStream(f), h); return h.digest("hex"); };
+        fs.mkdirSync(dir, { recursive: true });
+        for (const [from, name, want] of FILES) {
+          const f = path.join(dir, name);
+          if (fs.existsSync(f) && await sum(f) !== want) fs.rmSync(f, { force: true }); // damaged, or another version
+          await download(`${from}/${name}`, f, `speech: ${name}`);
+          if (await sum(f) !== want) { fs.rmSync(f, { force: true }); throw new Error(`${name} arrived damaged`); }
+        }
+        fs.rmSync(pkgs, { recursive: true, force: true });
+        pip("--no-deps", "--target", pkgs, ...PKGS);
+        got = true;
+      } catch (e) {
+        incomplete = true; // tried again at the next start
+        console.warn(`  ! Fast speech recognition could not be installed (${e.message ?? e}): whisper.cpp is used, which is slower`);
+      }
+      if (got && works()) { fs.writeFileSync(ready, mark); ok("fast speech recognition"); }
+      else if (got) console.warn("  ! Fast speech recognition does not run on this PC: whisper.cpp is used, which is slower");
+    }
+  }
   if (!sepBroken) try {
     console.log("  Separation models (MDX-Net Kim Vocal 2, Demucs)...");
     sh(venvPy, [path.join(root, "scripts", "separate.py"), "download", "-", "-"]);
@@ -673,9 +717,9 @@ if (!appRunning) {
     .concat(["whisper", "node", ".yt-dlp-checked"]), "not used by the app");
 }
 // speech models: the three sizes the app offers and the VAD model; any other ggml file is another version
-keepOnly(models, [...Object.values(MODELS), ...(fs.existsSync(path.join(models, MODELS.best)) ? [] : [OLD_BEST]), "ggml-silero-v5.1.2.bin", "hf", "mdx", "torch"], "not used by the app");
+keepOnly(models, [...Object.values(MODELS), ...(fs.existsSync(path.join(models, MODELS.best)) ? [] : [OLD_BEST]), "ggml-silero-v5.1.2.bin", "hf", "mdx", "torch", "listen"], "not used by the app");
 keepOnly(path.join(models, "mdx"), ["Kim_Vocal_2.onnx", "cache"], "not used by the app");
-keepOnly(path.join(root, "py"), ["python", "venv", "tmp", "cache", "opencl"], "not used by the app"); // (src/: voice cloning's code)
+keepOnly(path.join(root, "py"), ["python", "venv", "tmp", "cache", "opencl", "listen"], "not used by the app"); // (src/: voice cloning's code)
 
 // voice models (Hugging Face cache): when a model is updated, the old version stays next to the new one
 // (not while the app runs: it may be downloading a model into there right now)

@@ -24,7 +24,7 @@ import { findCaptions } from "./captions";
 import { download, reusableInput } from "./download";
 import { ttsAgent } from "./net";
 import { allOrStop, checkStop, killOnStop, orStop, stopSignal } from "./stop";
-import { BACKGROUND, VOCALS, separate, separationAvailable, stemsReady } from "./stems";
+import { BACKGROUND, VOCALS, listen, listenAvailable, separate, separationAvailable, stemsReady } from "./stems";
 
 export const VOICES = { male: "km-KH-PisethNeural", female: "km-KH-SreymomNeural" } as const;
 export type Voice = keyof typeof VOICES;
@@ -429,7 +429,20 @@ async function transcribe(wav: string, jd: string, lang: string, quality: string
   }
   const base = path.join(jd, "whisper");
 
+  // scripts/listen.py: the same speech model in half the time. whisper.cpp takes over when it is not installed or fails
+  // (and for the smaller models)
+  let fast = model.endsWith(MODELS.best) && listenAvailable();
   const whisper = async (file: string, language: string, label: string): Promise<WhisperJson> => {
+    if (fast) {
+      report("transcribe", 0, label);
+      try {
+        return await listen<WhisperJson>(jd, file, language, (f) => report("transcribe", f, `${label} ${Math.round(f * 100)}%${also}`));
+      } catch (e) {
+        checkStop(); // stopped on purpose: not a failure
+        console.warn(`The fast speech recognition failed, using whisper.cpp: ${e instanceof Error ? e.message : e}`);
+        fast = false;
+      }
+    }
     // whisper-cli reads its command line in Windows' ANSI code page: a folder named in Khmer would reach it as
     // "???". Run in the job folder with relative paths (plain ASCII wherever the app is installed).
     const rel = (p: string) => path.relative(jd, p);

@@ -1,22 +1,32 @@
 /**
- * Bridge to the Python worker (scripts/separate.py), installed by: npm run setup (start.cmd).
- * Separates the original voices from the music and effects, so the dub can remove or lower them on their own.
+ * Bridge to the Python workers, installed by: npm run setup (start.cmd).
+ * scripts/separate.py takes the original voices apart from the music and effects, so the dub can remove or lower
+ * them on their own; scripts/listen.py recognises speech, faster than whisper.cpp.
  */
 import { fs, fsp, path } from "./rt";
 import { orStop } from "./stop";
-import { ROOT, run, tool } from "./tools";
+import { MODELS_DIR, ROOT, run, tool } from "./tools";
 
 const PY_DIR = path.join(ROOT, "py");
 const PYTHON = path.join(PY_DIR, "venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
-const SCRIPT = path.join(ROOT, "scripts", "separate.py");
+const SCRIPT = path.join(ROOT, "scripts", "separate.py"), LISTEN = path.join(ROOT, "scripts", "listen.py");
 
 // .packages.json: written by setup only once the packages installed and load (a half-finished install has none)
 export const separationAvailable = () =>
   fs.existsSync(PYTHON) && fs.existsSync(path.join(PY_DIR, "venv", ".packages.json")) && fs.existsSync(SCRIPT);
 
+// models/listen/.ready: written by setup only once its packages and files are there, whole, and load
+export const listenAvailable = () => fs.existsSync(PYTHON) && fs.existsSync(LISTEN)
+  && fs.existsSync(path.join(MODELS_DIR, "listen", ".ready")) && fs.existsSync(path.join(PY_DIR, "listen"));
+
+/** Recognises the speech of a 16 kHz mono WAV; the answer looks like whisper.cpp's JSON. */
+export const listen = <T>(jd: string, wav: string, language: string, onProgress: (f: number) => void) =>
+  worker<T>("listen", jd, { wav, language }, onProgress, LISTEN, false);
+
 /** Runs one worker command; `onProgress` gets 0..1. Request and result travel as JSON files in the job folder. */
-async function worker<T>(cmd: string, jd: string, req: object, onProgress: (frac: number) => void): Promise<T> {
-  if (!separationAvailable()) {
+async function worker<T>(cmd: string, jd: string, req: object, onProgress: (frac: number) => void, script = SCRIPT,
+                         background = true): Promise<T> {
+  if (script === SCRIPT && !separationAvailable()) {
     throw new Error("Separating voices from music is not installed - close the app and run start.cmd again (setup installs it)");
   }
   const reqFile = path.join(jd, `py_${cmd}.json`), resFile = path.join(jd, `py_${cmd}.result.json`);
@@ -27,10 +37,10 @@ async function worker<T>(cmd: string, jd: string, req: object, onProgress: (frac
   // without the PC's own Python settings (e.g. Anaconda's PYTHONPATH): they would load other versions of the packages
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const k of Object.keys(env)) if (/^(PYTHONPATH|PYTHONHOME|PYTHONSTARTUP|PYTHONUSERBASE)$/i.test(k)) delete env[k];
-  await run(PYTHON, ["-u", SCRIPT, cmd, reqFile, resFile], {
-    // it runs while the editor, the voices or the next video are worked on: at normal priority it took most of the
+  await run(PYTHON, ["-u", script, cmd, reqFile, resFile], {
+    // the separation runs while the editor, the voices or the next video are worked on: at normal priority it took most of the
     // processor from them (mixing a 99-minute film took 95-177 s instead of about 20 s)
-    background: true,
+    background,
     env: { ...env, TMP: tmp, TEMP: tmp, PYTHONIOENCODING: "utf-8", PYTHONNOUSERSITE: "1" },
     onLine: (l) => {
       const m = l.match(/^PROGRESS (\d+) (\d+)/);
