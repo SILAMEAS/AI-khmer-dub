@@ -5,7 +5,7 @@ Follow these steps in order after you get the code from GitHub.
 ## Before you start
 
 - Windows 10 or 11, **64-bit**
-- At least **12 GB free** on the drive you use (setup downloads about 7 GB)
+- At least **16 GB free** on the drive you use (setup downloads about 11 GB; about 7 GB with `.\start.cmd --no-actors`, which leaves out the original actors' voices)
 - A working internet connection. The app also needs it later, to make the Khmer text and voices
 - **Git**: <https://git-scm.com/download/win>
 

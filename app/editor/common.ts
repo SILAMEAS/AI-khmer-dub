@@ -9,8 +9,8 @@ export const fullEdit = (e: Partial<EditOpts> | undefined): EditOpts => ({
 });
 
 export type Voice = "male" | "female";
-export type VoiceChoice = Voice | "auto";
-export type Segment = { start: number; end: number; text: string; km: string; f0?: number; voice?: Voice };
+export type VoiceChoice = Voice | "auto" | "like" | "actor";
+export type Segment = { start: number; end: number; text: string; km: string; f0?: number; db?: number; voice?: Voice; actor?: boolean };
 
 /** pitch: semitones; bass / treble: dB; echo: none, a small room or a big hall. */
 export type Tone = { pitch: number; bass: number; treble: number; echo: "none" | "room" | "hall" };
@@ -24,11 +24,12 @@ export type Mix = {
   music: number; duck: number; voice: number; loudnorm: boolean; bgm: number;
   split: boolean; voices: number; khmerTone: Tone; origTone: Tone; parts: Part[];
   denoise: 0 | 1 | 2; // noise reduction on the original sound: off, light, strong (on export)
+  laughs: boolean; // with the actors' own voices: their real laughs and cries between the lines stay
 };
 export const FLAT: Tone = { pitch: 0, bass: 0, treble: 0, echo: "none" };
 /** By default the original voices are removed (separated from the music), the music and effects stay. */
 export const DEFAULT_MIX: Mix = {
-  music: 80, duck: -1, voice: 0, loudnorm: true, bgm: 0, split: true, voices: 0, khmerTone: FLAT, origTone: FLAT, parts: [], denoise: 0,
+  music: 80, duck: -1, voice: 0, loudnorm: true, bgm: 0, split: true, voices: 0, khmerTone: FLAT, origTone: FLAT, parts: [], denoise: 0, laughs: true,
 };
 /** A project only edited: its own sound at full level, nothing separated. */
 export const EDIT_MIX: Mix = { ...DEFAULT_MIX, music: 100, split: false };

@@ -9,6 +9,7 @@ import { clock, type Issue, type Segment } from "./common";
 export function adviceFor(error: string): string | null {
   const has = (r: RegExp) => r.test(error);
   if (has(/Server restarted/i)) return "The app was closed while it was working. Retry goes on from there.";
+  if (has(/The voice program/i)) return "The program that copies the actors' voices could not run. Close other programs and retry. If it fails again, close the app and run start.cmd, which repairs it - or choose the Auto voice.";
   if (has(/ENOSPC|no space left|drive is full/i)) return "The drive is full. Free some space on it, then retry.";
   if (has(/EBUSY|EPERM|EACCES|being used by another|Permission denied/i)) return "Another program is using a file of this project (a video player, Explorer). Close it, then retry.";
   if (has(/bad allocation|out of memory|failed to allocate|ENOMEM|3221225477/i)) return "The PC ran out of memory. Close other programs, then retry.";

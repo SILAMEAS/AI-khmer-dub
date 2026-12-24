@@ -3,6 +3,7 @@
  * Audio is streamed through ffmpeg in chunks, so a 2-hour movie needs little RAM.
  */
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import { Readable, Transform, type TransformCallback } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -24,19 +25,23 @@ import { findCaptions } from "./captions";
 import { download, reusableInput } from "./download";
 import { ttsAgent } from "./net";
 import { allOrStop, checkStop, killOnStop, orStop, stopSignal } from "./stop";
-import { BACKGROUND, VOCALS, listen, listenAvailable, separate, separationAvailable, stemsReady } from "./stems";
+import {
+  BACKGROUND, VOCALS, likeAvailable, listen, listenAvailable, separate, separationAvailable, soundLike, speak, speakAvailable, stemsReady, turns, wordsIn,
+} from "./stems";
 
 export const VOICES = { male: "km-KH-PisethNeural", female: "km-KH-SreymomNeural" } as const;
 export type Voice = keyof typeof VOICES;
-/** auto: boy or girl per line, from the original speaker's voice. */
-export type VoiceChoice = Voice | "auto";
-export const defaultVoice = (): VoiceChoice => "auto";
+/** auto: boy or girl per line, from the original speaker's voice; like: auto, changed to sound like the speaker (like.py); actor: the original speaker's own voice (speak.py). */
+export type VoiceChoice = Voice | "auto" | "like" | "actor";
+export const defaultVoice = (): VoiceChoice => (likeAvailable() ? "like" : "auto");
 /** Why a requested voice can't be used, or null when it can. */
 export function voiceError(v: string): string | null {
-  return Object.hasOwn(VOICES, v) || v === "auto" ? null : "voice must be auto, male or female";
+  if (v === "actor") return speakAvailable() ? null : "The original actors' voices are not installed - close the app and run start.cmd again (setup installs them)";
+  if (v === "like") return likeAvailable() ? null : "The voices similar to the actors are not installed - close the app and run start.cmd again (setup installs them)";
+  return Object.hasOwn(VOICES, v) || v === "auto" ? null : "voice must be auto, like, actor, male or female";
 }
-/** A project saved when there was a voice-cloning choice: its lines get boy or girl voices instead. */
-export const knownVoice = (v: unknown): VoiceChoice => (v === "male" || v === "female" ? v : "auto");
+/** A project saved with the first voice cloning (removed since): its lines get boy or girl voices instead. */
+export const knownVoice = (v: unknown): VoiceChoice => (v === "male" || v === "female" || v === "actor" || v === "like" ? v : "auto");
 // Natural pitch of each Khmer voice (Hz) and how far it moves per Hz of SSML pitch offset,
 // measured from the voices themselves. Used to bring the dub close to the original speaker.
 const VOICE_PITCH: Record<Voice, { f0: number; perHz: number }> = {
@@ -63,6 +68,7 @@ export const PREVIEW_TEXT = "សួស្តី! នេះគឺជាសំឡ�
 /** f0/db: the original speaker's pitch (Hz, 0 = unclear) and loudness; voice: boy or girl for the line (editable). */
 export type Segment = {
   start: number; end: number; text: string; km: string; f0?: number; db?: number; voice?: Voice;
+  actor?: boolean; // marked 🎬: said in the actor's own voice, whatever voice the other lines have
 };
 export type Report = (stage: string, frac: number, msg: string) => void;
 export type Opts = {
@@ -87,11 +93,12 @@ export type Trim = { from: number; to: number };
  * split: separate the original voices from the music (Demucs; always so with voice cloning), so that
  * voices: the original voices get their own level (%; 0 = removed) and origTone their own sound;
  * khmerTone: sound of the Khmer voice; parts: other levels for stretches of the video (original sound and
- * Khmer voice, in %); denoise: hiss and hum taken out of the original sound (0 off, 1 light, 2 strong).
+ * Khmer voice, in %); denoise: hiss and hum taken out of the original sound (0 off, 1 light, 2 strong);
+ * laughs: with the actors' own voices, their real laughs, cries and breaths between the lines stay.
  */
 export type MixOpts = {
   music: number; duck: number; voice: number; loudnorm: boolean; bgm: number;
-  split: boolean; voices: number; khmerTone: Tone; origTone: Tone; parts: Part[]; denoise: 0 | 1 | 2;
+  split: boolean; voices: number; khmerTone: Tone; origTone: Tone; parts: Part[]; denoise: 0 | 1 | 2; laughs: boolean;
 };
 /** pitch: semitones; bass / treble: dB; echo: none, a room or a hall. */
 export type Tone = { pitch: number; bass: number; treble: number; echo: "none" | "room" | "hall" };
@@ -100,7 +107,7 @@ const FLAT: Tone = { pitch: 0, bass: 0, treble: 0, echo: "none" };
 // the original voices are removed by default (separated from the music when the voice tools are installed)
 export const DEFAULT_MIX: MixOpts = {
   music: 80, duck: -1, voice: 0, loudnorm: true, bgm: 0,
-  split: true, voices: 0, khmerTone: FLAT, origTone: FLAT, parts: [], denoise: 0,
+  split: true, voices: 0, khmerTone: FLAT, origTone: FLAT, parts: [], denoise: 0, laughs: true,
 };
 
 const num = (v: unknown, lo: number, hi: number, d: number) =>
@@ -120,7 +127,7 @@ export function parseMix(v: unknown): MixOpts {
   return { music: num(m.music, 0, 100, DEFAULT_MIX.music), duck: duck < 0 ? -1 : duck,
     voice: num(m.voice, -10, 10, DEFAULT_MIX.voice), loudnorm: m.loudnorm !== false, bgm: num(m.bgm, 0, 100, 0),
     split: m.split === undefined ? DEFAULT_MIX.split : m.split === true, voices: num(m.voices, 0, 150, 0), khmerTone: tone(m.khmerTone), origTone: tone(m.origTone),
-    parts, denoise: m.denoise === 1 || m.denoise === 2 ? m.denoise : 0 };
+    parts, denoise: m.denoise === 1 || m.denoise === 2 ? m.denoise : 0, laughs: m.laughs !== false };
 }
 /** Cut points from the browser; undefined when the whole video is used. */
 export function parseTrim(v: unknown): Trim | undefined {
@@ -496,16 +503,35 @@ type RawLine = { start: number; end: number; text: string; words: { text: string
 
 const cleanText = (t: string) => String(t).trim().replace(/^["“”「」『』]+|["“”「」『』]+$/g, "").trim();
 
-/** Whisper often cuts mid-sentence: glue the pieces back so translation and voice sound natural. */
-function glue(lines: RawLine[]): Segment[] {
+const OTHER_PERSON = 0.4; // two phrases less alike than this are said by two people (speak.py turns)
+
+/** How alike the voices of each phrase and the next are; nothing when that can't be told (then all may be joined). */
+async function voicesAlike(jd: string, wav: string, lines: RawLine[], report: Report): Promise<(number | null)[]> {
+  if (lines.length < 2 || !likeAvailable()) return [];
+  try {
+    const msg = "Finding where another person speaks";
+    report("analyze", 0, msg);
+    return (await turns(jd, wav, lines.map((l) => [l.start, l.end]), (f) => report("analyze", f, msg))).same;
+  } catch (e) {
+    checkStop();
+    console.warn("Finding where another person speaks failed, lines are joined without it:", e);
+    return [];
+  }
+}
+
+/**
+ * Whisper often cuts mid-sentence: glue the pieces back so translation and voice sound natural. `alike`: a question
+ * and its answer, said by two people, stay two lines.
+ */
+function glue(lines: RawLine[], alike: (number | null)[] = []): Segment[] {
   const segs: Segment[] = [];
   // Speech written without any punctuation (often so for Chinese) never shows where a sentence ends: joined up to
   // 15 s, whole conversations became one line, its subtitle there long before the voice said it. Shorter lines then.
   const marked = lines.filter((l) => /[.?!。？！…]$/.test(l.text)).length > lines.length * 0.1;
   const [gap, longest] = marked ? [0.6, 15] : [0.3, 6];
-  for (const l of lines) {
+  for (const [k, l] of lines.entries()) {
     const prev = segs[segs.length - 1];
-    if (prev && !/[.?!。？！…]$/.test(prev.text) && l.start - prev.end < gap
+    if (prev && (alike[k - 1] ?? 1) >= OTHER_PERSON && !/[.?!。？！…]$/.test(prev.text) && l.start - prev.end < gap
         && l.end - prev.start < longest) {
       prev.text += (/[一-鿿]$/.test(prev.text) ? "" : " ") + l.text;
       prev.end = l.end;
@@ -714,7 +740,7 @@ async function prepareSound(jd: string, opts: Opts, report: Report, src: string,
     ? { lines: captions.lines.map((c): RawLine => ({ ...c, words: [] })), language: captions.language }
     : await transcribe(wav, jd, opts.sourceLang, opts.quality, report);
   if (!lines.length) throw new Error("No speech was detected in this video");
-  const glued = glue(lines);
+  const glued = glue(lines, captions ? [] : await voicesAlike(jd, wav, lines, report));
   await analyzeSpeakers(jd, glued, report);
   heard = { language, segs: glued, ...(captions && { captions: captions.from }) };
   saveHeard(jd, heard);
@@ -801,14 +827,16 @@ const speakable = (text: string) => /[\p{L}\p{N}]/u.test(text);
 /** Something wrong with one line (from 0): it has no Khmer voice, or its text is not Khmer; `why` in plain words. */
 export type Issue = { line: number; kind: "voice" | "text" | "heard"; why: string };
 const WHY_FILE = "why.json"; // in tts/: why the voice service failed for a line, by line number
+const PLAIN_FILE = "plain.json"; // in tts/: with the actors' voices, the lines that got an AI voice and why
 
 /** The lines to look at. `voices`: also those without a voice (or with one made from another text). */
 export function lineIssues(jd: string, voices: boolean): Issue[] {
   let segs: Segment[];
   try { segs = loadSegments(jd); } catch { return []; } // not recognised yet
   const dir = path.join(jd, "tts");
-  let why: Record<string, string> = {};
+  let why: Record<string, string> = {}, plain: Record<string, string> = {};
   try { why = JSON.parse(fs.readFileSync(path.join(dir, WHY_FILE), "utf8")); } catch { /* none failed */ }
+  try { plain = JSON.parse(fs.readFileSync(path.join(dir, PLAIN_FILE), "utf8")); } catch { /* none */ }
   const voiced = (i: number, km: string) => {
     try { return fs.existsSync(path.join(dir, `${i}.mp3`)) && JSON.parse(fs.readFileSync(path.join(dir, `${i}.key`), "utf8"))[0] === km.trim(); }
     catch { return false; }
@@ -821,7 +849,8 @@ export function lineIssues(jd: string, voices: boolean): Issue[] {
     if (!s.km.trim() || !speakable(s.km)) return []; // emptied on purpose, or nothing to say in it
     if (notKhmer(s.km)) return [{ line: i, kind: "text", why: `Not Khmer: “${s.km.trim().slice(0, 40)}”. For a name, type it in Khmer or add it to the Glossary` }];
     if (stuck(i)) return [{ line: i, kind: "heard", why: "The same words many times in a row: listen whether that is really said" }];
-    return voices && !voiced(i, s.km) ? [{ line: i, kind: "voice", why: `No Khmer voice: ${why[i] ?? "it was not made yet"}` }] : [];
+    if (voices && !voiced(i, s.km)) return [{ line: i, kind: "voice", why: `No Khmer voice: ${why[i] ?? "it was not made yet"}` }];
+    return voices && plain[i] ? [{ line: i, kind: "voice", why: `AI voice instead of the actor's: ${plain[i]}` }] : [];
   });
 }
 
@@ -854,7 +883,7 @@ function pitchOffset(voice: Voice, speakerF0: number): number {
 }
 
 // auto: the boy or girl voice closest to the speaker, found for each line
-const lineVoice = (s: Segment, choice: VoiceChoice): Voice => (choice === "auto" ? s.voice ?? "female" : choice);
+const lineVoice = (s: Segment, choice: VoiceChoice): Voice => (choice === "male" || choice === "female" ? choice : s.voice ?? "female");
 
 /**
  * Khmer voice for every line. A line made before with the same text, voice, speed and pitch is kept
@@ -957,6 +986,97 @@ async function ttsAll(segs: Segment[], opts: Opts, duration: number, dir: string
   return { failed: failed.sort((a, b) => a - b), reason };
 }
 
+/** Whether this line is said in the actor's own voice: chosen for all, or the line is marked. */
+const speaksAsActor = (s: Segment, opts: Opts) => opts.voice === "actor" || (!!s.actor && speakAvailable());
+
+/** What an actor's line is made from; the same line keeps its sound, also when other lines change or are tried in between. */
+const actorKey = (s: Segment) => JSON.stringify([s.km.trim(), "actor", s.start, s.end]);
+const actorFile = (jd: string, s: Segment) =>
+  path.join(jd, "actors", createHash("sha1").update(actorKey(s)).digest("hex").slice(0, 16) + ".mp3");
+
+/**
+ * Khmer lines in the voice of the person who says them, with the feeling of that very line (scripts/speak.py). About
+ * 3-4 s of work per second of speech, so each finished line is kept in actors/: stopping, another voice in between or
+ * an edited line never costs it. A line whose words stay unclear gets an AI voice, and the editor says so.
+ * `lines`: the ones to be said so; `again`: made once more, also when they are there.
+ */
+async function actorsAll(jd: string, segs: Segment[], opts: Opts, meta: Meta, report: Report, lines: Set<number>, again: boolean) {
+  const dir = path.join(jd, "tts"), text = (s: Segment) => s.km.trim();
+  await fsp.mkdir(dir, { recursive: true });
+  await fsp.mkdir(path.join(jd, "actors"), { recursive: true });
+  const noted = (f: string): Record<string, string> => {
+    try { return JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")); } catch { return {}; }
+  };
+  const bad = (s: Segment) => actorFile(jd, s) + ".unclear"; // tried before without success: not again by itself
+  const mine = segs.map((s, i) => ({ s, i })).filter(({ s, i }) => speakable(s.km) && !notKhmer(s.km) && lines.has(i));
+  const seed = again ? 1 + Math.floor(Math.random() * 1e6) : 1; // asked for again: another try, not the same sound
+  // (the sound a line had is only replaced by a better one: a try that fails takes nothing away)
+  if (again) for (const { s } of mine) await fsp.rm(bad(s), { force: true });
+  const todo = again ? mine : mine.filter(({ s }) => !fs.existsSync(actorFile(jd, s)) && !fs.existsSync(bad(s)));
+  if (todo.length) {
+    if (!stemsReady(jd, meta.duration)) await separateVoices(jd, meta, report);
+    const msg = (n: number) => `Copying the actors' voices ${n}/${todo.length}`;
+    report("tts", 0, msg(0));
+    let n = 0;
+    await speak(jd, todo.map(({ s }) => ({ text: text(s), start: s.start, end: s.end, out: actorFile(jd, s), seed })), (k, clear) => {
+      if (!clear && !fs.existsSync(actorFile(jd, todo[k].s))) fs.writeFileSync(bad(todo[k].s), "");
+      report("tts", ++n / todo.length, msg(n));
+    });
+  }
+  const plain = noted(PLAIN_FILE), why = noted(WHY_FILE), other: number[] = [];
+  for (const [i, s] of segs.entries()) {
+    if (!lines.has(i)) { if (!speaksAsActor(s, opts)) delete plain[i]; continue; }
+    delete plain[i];
+    const from = actorFile(jd, s), to = path.join(dir, `${i}.mp3`), key = path.join(dir, `${i}.key`);
+    if (!text(s) || !fs.existsSync(from)) {
+      other.push(i);
+      if (fs.existsSync(bad(s))) plain[i] = "the copied voice was not clear enough. ↻ Voice tries again";
+      continue;
+    }
+    delete why[i];
+    try { if (!again && fs.existsSync(to) && fs.readFileSync(key, "utf8") === actorKey(s)) continue; } catch { /* no key: made again */ }
+    await fsp.rm(key, { force: true });
+    await fsp.copyFile(from, to);
+    await fsp.writeFile(key, actorKey(s), "utf8");
+  }
+  await fsp.writeFile(path.join(dir, PLAIN_FILE), JSON.stringify(plain), "utf8");
+  await fsp.writeFile(path.join(dir, WHY_FILE), JSON.stringify(why), "utf8");
+  return other.length ? ttsAll(segs, { ...opts, voice: opts.voice === "actor" ? "auto" : opts.voice }, meta.duration, dir, report, other) : { failed: [], reason: "" };
+}
+
+const LIKE_BY = "openvoice2-own-1"; // how it is done: another way makes every line again
+/** What the similar voice of a line is made from: its AI voice and the actor's line. null: no AI voice here (or already the actor's). */
+function likeKey(jd: string, i: number, s: Segment): string | null {
+  const mp3 = path.join(jd, "tts", `${i}.mp3`);
+  try {
+    const key = fs.readFileSync(path.join(jd, "tts", `${i}.key`), "utf8"), { mtimeMs, size } = fs.statSync(mp3);
+    return JSON.parse(key)[1] === "actor" ? null : JSON.stringify([LIKE_BY, key, mtimeMs, size, s.start, s.end]);
+  } catch { return null; }
+}
+/** The sound of a line: changed to be like the actor's when chosen and made for this very voice, else as it came. */
+function lineSound(jd: string, i: number, s: Segment, opts: Opts): string {
+  if (opts.voice === "like") {
+    const f = path.join(jd, "tts", "like", `${i}.wav`), key = likeKey(jd, i, s);
+    try { if (key && fs.existsSync(f) && fs.readFileSync(f + ".key", "utf8") === key) return f; } catch { /* not made */ }
+  }
+  return path.join(jd, "tts", `${i}.mp3`);
+}
+
+/** The AI voices changed to sound like the actors (scripts/like.py): about 0.15 s of work per second of speech. */
+async function likeAll(jd: string, segs: Segment[], opts: Opts, meta: Meta, report: Report) {
+  const dir = path.join(jd, "tts", "like");
+  await fsp.mkdir(dir, { recursive: true });
+  const keys = segs.map((s, i) => likeKey(jd, i, s));
+  const todo = segs.map((_, i) => i).filter((i) => keys[i] && lineSound(jd, i, segs[i], opts).endsWith(".mp3"));
+  if (!todo.length) return;
+  if (!stemsReady(jd, meta.duration)) await separateVoices(jd, meta, report);
+  const out = (i: number) => path.join(dir, `${i}.wav`), msg = "Making the voices similar to the actors";
+  report("tts", 0, msg);
+  for (const i of todo) await fsp.rm(out(i) + ".key", { force: true });
+  await soundLike(jd, segs.map((s) => [s.start, s.end, s.voice ?? ""]), todo.map((n) => ({ n, src: path.join(jd, "tts", `${n}.mp3`), out: out(n) })),
+    (f) => report("tts", f, msg), (n) => fs.writeFileSync(out(n) + ".key", keys[n]!));
+}
+
 export async function voicePreview(voice: Voice, rate: number, out: string) {
   const tts = await newTts(voice);
   try { await fsp.writeFile(out, await synth(tts, PREVIEW_TEXT, rate)); } finally { tts.close(); }
@@ -994,7 +1114,7 @@ type Made = { src: string; n: number; key?: string; len?: number };
  * disk as 16-bit sound, so an export decodes only the lines that changed - a 2-hour film otherwise ran thousands of
  * ffmpeg on every export. That costs ~300 MB per hour of speech (half of the f32 they used to be), removed with the job.
  */
-async function placeClips(segs: Segment[], dir: string, duration: number, match: boolean,
+async function placeClips(segs: Segment[], dir: string, files: string[], duration: number, match: boolean,
                           report: Report): Promise<Clip[]> {
   const clips: Clip[] = [];
   let cursor = 0;
@@ -1007,7 +1127,6 @@ async function placeClips(segs: Segment[], dir: string, duration: number, match:
 
   // A changed line is decoded (one ffmpeg per line, many in parallel) and kept on disk, not in memory: a 4-hour film
   // has thousands of lines, hours of sound. Only the lengths stay in memory to place the lines.
-  const files = segs.map((_, i) => path.join(dir, `${i}.mp3`));
   const book = path.join(dir, "clips.json");
   let made: Record<number, Made> = {};
   try { made = JSON.parse(await fsp.readFile(book, "utf8")); } catch { /* none yet (or unreadable): every line is made */ }
@@ -1121,6 +1240,76 @@ function duckKeypoints(intervals: [number, number][], low: number, high: number,
     g.push(high, low, low, high);
   }
   return { t, g };
+}
+
+/**
+ * The actors' real laughs, cries and gasps between the lines, as clips for the voice track: everything clearly heard
+ * in the separated voices while no line is said, as loud beside the Khmer as it was beside the original lines. Sounds
+ * with words in them (a shout the recognition missed) are left out: they are not Khmer. Kept until a line moves.
+ */
+async function realSounds(jd: string, segs: Segment[], clips: Clip[], meta: Meta, report: Report): Promise<Clip[]> {
+  const { duration } = meta, dir = path.join(jd, "tts", "real"), list = path.join(dir, "list.json");
+  let out: Clip[] = [];
+  const from = JSON.stringify([segs.map((s) => [s.start, s.end, s.db]), clips.map((c) => [c.pos, c.len])]);
+  try {
+    const before = JSON.parse(await fsp.readFile(list, "utf8")) as { from: string; clips: Clip[] };
+    if (before.from === from && before.clips.every((c) => fs.existsSync(c.file))) return before.clips;
+  } catch { /* not made yet */ }
+  const msg = "Keeping the actors' real laughs and cries";
+  report("mix", 0.3, msg);
+  await fsp.rm(dir, { recursive: true, force: true });
+  await fsp.mkdir(dir, { recursive: true });
+  const level = median(segs.map((s) => s.db).filter((d): d is number => d !== undefined && d > -60)) || -30;
+  const heard = 10 ** ((level - 14) / 20), gain = Math.min(6, 10 ** ((VOICE_DB - level) / 20));
+  const said = mergeRanges([...segs.map((s) => ({ from: s.start - 0.1, to: s.end + 0.15 })),
+    ...clips.map((c) => ({ from: c.pos / SR, to: (c.pos + c.len) / SR }))]);
+  const { fd, offset } = wavData(path.join(jd, VOCALS));
+  try {
+    const step = Math.round(SR * 0.02), hold = 15; // 20 ms; a pause up to 0.3 s stays part of one sound
+    let at = 0;
+    for (const gap of [...said, { from: duration, to: duration }]) {
+      const a = Math.max(0, Math.round(at * SR)), b = Math.round(Math.min(gap.from, duration) * SR);
+      at = Math.max(at, gap.to);
+      // a minute at a time: the time before the first line can be long
+      for (let p = a; b - p > SR * 0.25; p += SR * 60) {
+        checkStop();
+        const buf = Buffer.alloc(Math.min(b - p, SR * 60) * 2);
+        const got = fs.readSync(fd, buf, 0, buf.length, offset + p * 2) >> 1;
+        const x = new Int16Array(got);
+        new Uint8Array(x.buffer).set(buf.subarray(0, got * 2));
+        const loud: number[] = [];
+        for (let k = 0; (k + 1) * step <= got; k++) {
+          let e = 0;
+          for (let j = k * step; j < (k + 1) * step; j++) e += x[j] * x[j];
+          if (Math.sqrt(e / step) / 32768 > heard) loud.push(k);
+        }
+        for (let i = 0; i < loud.length;) {
+          let j = i;
+          while (j + 1 < loud.length && loud[j + 1] - loud[j] <= hold) j++;
+          const s = Math.max(0, (loud[i] - 4) * step), e = Math.min(got, (loud[j] + 5) * step);
+          if (j - i >= 9) { // at least 0.2 s of sound: not a click
+            const clip = new Int16Array(e - s), fade = Math.round(SR * 0.05);
+            for (let t = 0; t < clip.length; t++) {
+              const v = x[s + t] * gain * Math.min(1, t / fade, (clip.length - 1 - t) / fade);
+              clip[t] = Math.max(-31000, Math.min(31000, Math.round(v)));
+            }
+            const file = path.join(dir, `${out.length}.pcm`);
+            await fsp.writeFile(file, Buffer.from(clip.buffer));
+            out.push({ i: -1, pos: p + s, len: clip.length, file });
+          }
+          i = j + 1;
+        }
+      }
+    }
+  } finally { fs.closeSync(fd); }
+  if (out.length) {
+    const { words } = await wordsIn(jd, out.map((c) => c.file), SR, meta.language, (f) => report("mix", 0.3 + f * 0.6, msg));
+    const spoken = out.filter((_, i) => words[i]);
+    out = out.filter((_, i) => !words[i]);
+    for (const c of spoken) await fsp.rm(c.file, { force: true });
+  }
+  await fsp.writeFile(list, JSON.stringify({ from, clips: out }), "utf8");
+  return out;
 }
 
 /**
@@ -1623,6 +1812,8 @@ export async function findSilences(jd: string, meta: Meta, min = 0.8, db = -35, 
  * is kept with the text, voice, speed and pitch it was made from (ttsAll): dub() makes a line changed since again.
  */
 export async function voicesAhead(jd: string, opts: Opts, meta: Meta) {
+  if (opts.voice === "actor") return; // hours of work for a film: only when asked for, with the text checked
+  // (lines marked 🎬 get an AI voice here too: it is quick, and there should the actor's not come out clearly)
   // a copy of the settings: they can be changed in the editor meanwhile, and a line must match what it is kept with
   await ttsAll(loadSegments(jd), structuredClone(opts), meta.duration, path.join(jd, "tts"), () => {});
 }
@@ -1635,7 +1826,22 @@ export async function dub(jd: string, opts: Opts, meta: Meta, report: Report, on
     saveSegments(jd, segs);
   }
   const ttsDir = path.join(jd, "tts");
-  const { failed, reason } = await ttsAll(segs, opts, meta.duration, ttsDir, report, only);
+  const wanted = segs.map((_, i) => i).filter((i) => !only || only.includes(i));
+  const actors = wanted.filter((i) => speaksAsActor(segs[i], opts)), ai = wanted.filter((i) => !actors.includes(i));
+  // no actor's voice anywhere: nothing to say about one that was not clear
+  if (!segs.some((s) => speaksAsActor(s, opts))) await fsp.rm(path.join(ttsDir, PLAIN_FILE), { force: true });
+  const failed: number[] = [];
+  let reason = "";
+  const took = (r: { failed: number[]; reason: string }) => { failed.push(...r.failed); reason ||= r.reason; };
+  if (ai.length) took(await ttsAll(segs, opts, meta.duration, ttsDir, report, ai)); // the quick ones first
+  if (actors.length) took(await actorsAll(jd, segs, opts, meta, report, new Set(actors), !!only));
+  failed.sort((a, b) => a - b);
+  let plain = "";
+  if (opts.voice === "like") await likeAll(jd, segs, opts, meta, report).catch((e) => {
+    checkStop(); // (stopped by the user: not a failure)
+    console.error("Making the voices similar to the actors failed:", e);
+    plain = "The voices could not be made similar to the actors, so the normal AI voices are used. Try Update voices again";
+  });
   // the voices apart from the music are made in the background (the editor asks for them), not here
   await layers(jd, segs, opts, meta, report, false);
   if (failed.length) {
@@ -1643,6 +1849,7 @@ export async function dub(jd: string, opts: Opts, meta: Meta, report: Report, on
     return `No Khmer voice for ${failed.length > 6 ? `${failed.length} lines (${shown}, ...)` : `line${failed.length > 1 ? "s" : ""} ${shown}`}`
       + `: ${reason || "nothing to say in it"}`;
   }
+  return plain || undefined;
 }
 
 /**
@@ -1652,8 +1859,16 @@ export async function dub(jd: string, opts: Opts, meta: Meta, report: Report, on
 async function layers(jd: string, segs: Segment[], opts: Opts, meta: Meta, report: Report, stems = true): Promise<Clip[]> {
   const src = path.join(jd, meta.input);
   if (stems && wantsStems(opts)) await separateVoices(jd, meta, report); // done once per video, then kept
-  const clips = await placeClips(segs, path.join(jd, "tts"), meta.duration, opts.match !== false, report);
-  await writeVoiceTrack(jd, clips, meta.duration); // the clips stay for the next export (placeClips)
+  const clips = await placeClips(segs, path.join(jd, "tts"), segs.map((s, i) => lineSound(jd, i, s, opts)), meta.duration, opts.match !== false, report);
+  const m = parseMix(opts.mix);
+  // (with the original voices kept in the mix, their laughs are heard already)
+  const real = (opts.voice === "like" || segs.some((s) => speaksAsActor(s, opts))) && m.laughs && !m.voices && wantsStems(opts) && listenAvailable() && stemsReady(jd, meta.duration)
+    ? await realSounds(jd, segs, clips, meta, report).catch((e) => {
+      checkStop(); // (stopped by the user: not a failure)
+      console.warn("The real laughs and cries are left out:", e);
+      return [];
+    }) : [];
+  await writeVoiceTrack(jd, [...clips, ...real], meta.duration); // the clips stay for the next export (placeClips)
   writeSubs(jd, timedSubs(segs, clips, meta.duration));
   return clips;
 }

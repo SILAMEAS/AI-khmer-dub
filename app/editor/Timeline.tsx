@@ -23,6 +23,7 @@ const SubClip = memo(function SubClip({ s, i, pps, on, edited, bad, onPick }: {
     <div className={`tl-clip sub ${on ? "on" : ""} ${s.km.trim() ? "" : "empty"} ${bad ? "bad" : ""}`}
       style={{ left: s.start * pps, width: Math.max(4, (s.end - s.start) * pps - 1) }} title={`${clock(s.start)} ${s.km}${bad ? `\n⚠ ${bad}` : ""}`}
       onPointerDown={(e) => { e.stopPropagation(); onPick(i, s.start); }}>
+      {s.actor && <span title="In the actor's own voice">🎬 </span>}
       {edited && <i className="dot" title="Edited: its voice is made again in a moment" />}
       <span className="km">{s.km}</span>
     </div>
