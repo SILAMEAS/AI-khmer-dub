@@ -16,12 +16,12 @@ const MAX_ZOOM = 30;
  * One subtitle line on its track. A long video has thousands: each is only drawn again when it changes itself
  * (its text, selected, the zoom), not when another line is typed in.
  */
-const SubClip = memo(function SubClip({ s, i, pps, on, edited, onPick }: {
-  s: Segment; i: number; pps: number; on: boolean; edited: boolean; onPick: (i: number, t: number) => void;
+const SubClip = memo(function SubClip({ s, i, pps, on, edited, bad, onPick }: {
+  s: Segment; i: number; pps: number; on: boolean; edited: boolean; bad?: string; onPick: (i: number, t: number) => void;
 }) {
   return (
-    <div className={`tl-clip sub ${on ? "on" : ""} ${s.km.trim() ? "" : "empty"}`}
-      style={{ left: s.start * pps, width: Math.max(4, (s.end - s.start) * pps - 1) }} title={`${clock(s.start)} ${s.km}`}
+    <div className={`tl-clip sub ${on ? "on" : ""} ${s.km.trim() ? "" : "empty"} ${bad ? "bad" : ""}`}
+      style={{ left: s.start * pps, width: Math.max(4, (s.end - s.start) * pps - 1) }} title={`${clock(s.start)} ${s.km}${bad ? `\n⚠ ${bad}` : ""}`}
       onPointerDown={(e) => { e.stopPropagation(); onPick(i, s.start); }}>
       {edited && <i className="dot" title="Edited: its voice is made again in a moment" />}
       <span className="km">{s.km}</span>
@@ -44,10 +44,10 @@ function Head({ playhead, pps, zoom, scroller, onDrag }: {
   return <div className="tl-playhead" style={{ left: time * pps }} onPointerDown={onDrag} />;
 }
 
-export const Timeline = memo(function Timeline({ duration, playhead, onSeek, segs, edited, selected, onSelect, parts, selectedPart, onSelectPart,
+export const Timeline = memo(function Timeline({ duration, playhead, onSeek, segs, edited, bad, selected, onSelect, parts, selectedPart, onSelectPart,
   trim, onTrim, cuts, selectedCut, onSelectCut, marks, stickers, selectedSticker, onSelectSticker }: {
   duration: number; playhead: Playhead; onSeek: (t: number) => void;
-  segs: Segment[] | null; edited: Set<number>; selected: number | null; onSelect: (i: number | null) => void;
+  segs: Segment[] | null; edited: Set<number>; bad: Map<number, string>; selected: number | null; onSelect: (i: number | null) => void;
   parts: Part[]; selectedPart: number | null; onSelectPart: (i: number | null) => void;
   trim: { from: number; to: number } | null; onTrim?: (t: { from: number; to: number }) => void;
   /** parts cut out of the video, the In / Out marks for the next cut, stickers */
@@ -173,7 +173,7 @@ export const Timeline = memo(function Timeline({ duration, playhead, onSeek, seg
             </div>
             <div className="tl-track">
               {segs?.map((s, i) => (
-                <SubClip key={i} s={s} i={i} pps={pps} on={selected === i} edited={edited.has(i)} onPick={pick} />
+                <SubClip key={i} s={s} i={i} pps={pps} on={selected === i} edited={edited.has(i)} bad={bad.get(i)} onPick={pick} />
               ))}
             </div>
             <div className="tl-track">

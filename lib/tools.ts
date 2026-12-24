@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
+import os from "node:os";
 import { fs, path } from "./rt";
+import { forEveryone, stopSignal } from "./stop";
 
 export const ROOT = process.cwd();
 export const BIN = path.join(ROOT, "bin");
@@ -34,7 +36,7 @@ let acp: Promise<number> | undefined;
  */
 export function ansiCodePage(): Promise<number> {
   if (process.platform !== "win32") return Promise.resolve(0);
-  acp ??= run("reg", ["query", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage", "/v", "ACP"])
+  acp ??= forEveryone(() => run("reg", ["query", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage", "/v", "ACP"]))
     .then((b) => Number(/ACP\s+REG_SZ\s+(\d+)/.exec(b.toString())?.[1]) || 0, () => 0);
   return acp;
 }
@@ -53,17 +55,26 @@ export function tool(name: "ffmpeg" | "ffprobe" | "yt-dlp" | "whisper-cli"): str
 /**
  * idleTimeout: stop the program when it prints nothing for this many ms (e.g. a download stuck on a blocked network).
  * signal: stop it on request (e.g. a download whose addresses expired: retrying them is no use).
+ * background: gives way to everything else on the PC (same result, only later when the processor is busy).
  * keepOutput: false reads stdout only line by line (onLine) instead of keeping it (hours of download progress).
  */
 type RunOpts = {
   cwd?: string; env?: NodeJS.ProcessEnv; onLine?: (line: string) => void; idleTimeout?: number; signal?: AbortSignal;
   keepOutput?: boolean;
+  background?: boolean;
 };
 
-/** Run a program; resolves with stdout. Rejects with the tail of stderr on failure. */
+/**
+ * Run a program; resolves with stdout. Rejects with the tail of stderr on failure. Inside a job it also ends when the
+ * job is stopped (lib/stop.ts).
+ */
 export function run(cmd: string, args: string[], opts: RunOpts = {}): Promise<Buffer> {
+  const signals = [opts.signal, stopSignal()].filter((s): s is AbortSignal => !!s);
+  const halted = () => signals.find((s) => s.aborted);
+  if (halted()) return Promise.reject(new Error(`${path.basename(cmd)} stopped: ${String(halted()!.reason ?? "")}`));
   return new Promise((resolve, reject) => {
     const p = spawn(cmd, args, { cwd: opts.cwd, env: opts.env, windowsHide: true });
+    if (opts.background && p.pid) try { os.setPriority(p.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch { /* ended already */ }
     const out: Buffer[] = [];
     let err = "";
     let partial = "";
@@ -87,14 +98,16 @@ export function run(cmd: string, args: string[], opts: RunOpts = {}): Promise<Bu
     };
     alive();
     const onAbort = () => stop();
-    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    for (const s of signals) s.addEventListener("abort", onAbort, { once: true });
+    const unlisten = () => { for (const s of signals) s.removeEventListener("abort", onAbort); };
     p.stdout.on("data", (c: Buffer) => { if (opts.keepOutput !== false) out.push(c); lines(c); alive(); });
     p.stderr.on("data", (c: Buffer) => { err = (err + c.toString("utf8")).slice(-4000); lines(c); alive(); });
-    p.on("error", (e) => { clearTimeout(idle); reject(e); });
+    p.on("error", (e) => { clearTimeout(idle); unlisten(); reject(e); });
     p.on("close", (code) => {
       clearTimeout(idle);
-      opts.signal?.removeEventListener("abort", onAbort);
-      if (opts.signal?.aborted) reject(new Error(`${path.basename(cmd)} stopped: ${String(opts.signal.reason ?? "")}\n${err.slice(-1500)}`));
+      unlisten();
+      const by = halted();
+      if (by) reject(new Error(`${path.basename(cmd)} stopped: ${String(by.reason ?? "")}\n${err.slice(-1500)}`));
       else if (stalled) {
         reject(new Error(`${path.basename(cmd)} timed out: no response for ${Math.round(opts.idleTimeout! / 1000)} s\n${err.slice(-1500)}`));
       } else if (code === 0) resolve(Buffer.concat(out));
@@ -122,7 +135,7 @@ export async function probeDuration(file: string): Promise<number> {
 let filters: Promise<string> | undefined;
 /** Whether this ffmpeg build has an audio filter (builds differ, e.g. rubberband is optional). */
 export async function hasFilter(name: string): Promise<boolean> {
-  filters ??= run(tool("ffmpeg"), ["-hide_banner", "-filters"]).then((b) => b.toString(), () => "");
+  filters ??= forEveryone(() => run(tool("ffmpeg"), ["-hide_banner", "-filters"])).then((b) => b.toString(), () => "");
   return new RegExp(`^\\s*\\S+\\s+${name}\\s`, "m").test(await filters);
 }
 

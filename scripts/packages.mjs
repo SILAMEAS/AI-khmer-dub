@@ -14,3 +14,17 @@ if (!fs.existsSync(mark) || fs.readFileSync(mark, "utf8") !== lock) {
   execSync("npm install --no-save --no-audit --no-fund", { cwd: root, stdio: "inherit" });
   fs.writeFileSync(mark, lock);
 }
+
+// "npm start" runs the last build: made again when the code is newer (start.cmd does the same), or changes never show
+if (process.env.npm_lifecycle_event === "prestart") {
+  const newest = (p) => {
+    const s = fs.statSync(p);
+    return s.isDirectory() ? Math.max(0, ...fs.readdirSync(p).map((n) => newest(path.join(p, n)))) : s.mtimeMs;
+  };
+  const code = ["app", "lib", "proxy.ts", "instrumentation.ts", "next.config.ts", "package.json", "tsconfig.json"];
+  const build = path.join(root, ".next", "BUILD_ID");
+  if (!fs.existsSync(build) || Math.max(...code.map((p) => newest(path.join(root, p)))) > fs.statSync(build).mtimeMs) {
+    console.log("The app changed - building it...");
+    execSync("npm run build", { cwd: root, stdio: "inherit" });
+  }
+}

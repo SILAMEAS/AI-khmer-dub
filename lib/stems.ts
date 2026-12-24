@@ -3,6 +3,7 @@
  * Separates the original voices from the music and effects, so the dub can remove or lower them on their own.
  */
 import { fs, fsp, path } from "./rt";
+import { orStop } from "./stop";
 import { ROOT, run, tool } from "./tools";
 
 const PY_DIR = path.join(ROOT, "py");
@@ -27,6 +28,9 @@ async function worker<T>(cmd: string, jd: string, req: object, onProgress: (frac
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const k of Object.keys(env)) if (/^(PYTHONPATH|PYTHONHOME|PYTHONSTARTUP|PYTHONUSERBASE)$/i.test(k)) delete env[k];
   await run(PYTHON, ["-u", SCRIPT, cmd, reqFile, resFile], {
+    // it runs while the editor, the voices or the next video are worked on: at normal priority it took most of the
+    // processor from them (mixing a 99-minute film took 95-177 s instead of about 20 s)
+    background: true,
     env: { ...env, TMP: tmp, TEMP: tmp, PYTHONIOENCODING: "utf-8", PYTHONNOUSERSITE: "1" },
     onLine: (l) => {
       const m = l.match(/^PROGRESS (\d+) (\d+)/);
@@ -58,7 +62,7 @@ export function separate(jd: string, input: string, duration: number, onProgress
   // asked for again while it runs (the background task, then an export): wait for the same run, never two at once
   const busy = (g.__khmerSeparating ??= new Map());
   const now = busy.get(jd);
-  if (now) { now.listeners.add(onProgress); return now.done; }
+  if (now) { now.listeners.add(onProgress); return orStop(now.done); }
   const listeners = new Set([onProgress]);
   const done = separateOnce(jd, input, duration, (f) => listeners.forEach((l) => l(f))).finally(() => busy.delete(jd));
   busy.set(jd, { done, listeners });

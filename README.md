@@ -125,10 +125,11 @@ It is a `.cmd` file on purpose: new Windows PCs block PowerShell scripts (`.ps1`
 |   | **yt-dlp** | downloads videos from links (updates itself once a day) | `bin/yt-dlp.exe` | small |
 |   | **aria2c** | downloads each video file over 8 connections at once | `bin/aria2c.exe` | small |
 |   | **Deno** | runs YouTube's JavaScript for yt-dlp (without it: 480p at most, or "not a bot" errors) | `bin/deno.exe` | ~0.1 GB |
-| 4 | Speech models | Whisper `large-v3-turbo` + Silero VAD (skips music and silence) | `models/` | ~0.6 GB |
+| 4 | Speech models | Whisper `large-v3-turbo` (q8) + Silero VAD (skips music and silence) | `models/` | ~0.9 GB |
 | 5 | **Python 3.12** | a **portable** Python downloaded into the project (nothing installed in Windows); an existing environment made from a Python elsewhere is moved here | `py/python/` | ~0.1 GB |
 |   | Python environment | a private environment just for this app | `py/venv/` | – |
 | 6 | Voice separation packages | PyTorch (CPU) 2.14.1, Demucs 4.1.0, OpenVINO 2026.4.1 – **exact tested versions**; packages left from older versions of the app are uninstalled | `py/venv/` | ~1 GB |
+|   | **OpenCL** (Windows x64) | Khronos' current `OpenCL.dll`, used only by the voice separation: with the old one many PCs have in Windows, the Intel graphics are not found and the slower CPU does the work. Nothing in Windows is changed | `py/opencl/` | < 1 MB |
 |   | Separation models | MDX-Net Kim Vocal 2 + Demucs (voices apart from the music) | `models/` | ~0.2 GB |
 | 7 | **Duplicates** | removes older versions of a model, second copies and anything the app does not use: other `ggml-*.bin` files, old voice-model versions, Node packages not in `package-lock.json`, a second version of a Python package, OpenVINO's compiled model after an OpenVINO upgrade, the portable Node.js once the PC's own is new enough | – | frees space |
 | 8 | Build | `npm run build` | `.next/` | small |
@@ -207,13 +208,18 @@ merged until you press **Export**, so editing is instant.
 
 1. **📁 Media** – **Import video** (or drop it on the player, or paste a link), the original language, and
    *Check the translation first*. To dub only a part, drag the white **cut handles** in the timeline (or type the
-   times on the right). Press **▶ Start dubbing**. Your projects are listed here too (✕ deletes one with its files).
+   times on the right). Press **▶ Start dubbing**. Your projects are listed here too (✕ deletes one with its files, also while it is
+   working). **■ Stop** ends what a project is doing: finished work is kept, *Try again* goes on from there, and the
+   next project in the queue starts.
 2. **🗣 Voice** – 🎭 *Auto*, 👦 *Boy* or 👧 *Girl*, speaking speed, *sound like the speaker*.
    With original voices, play each **Person** found in the video.
 3. **💬 Captions** – every line, editable, with **Find / Replace all**. Click a line (here or in the timeline) to
    jump to it; on the right you can play it, edit the Khmer, change who says it (or 👦 / 👧). Edited lines get a
    yellow dot. On the right: the **subtitle style** – presets, font (or *Upload*), size, colours, outline or box,
    top or bottom, animation (fade / pop), *Khmer + original*.
+   **⚠ Problems** (Captions) lists every line that needs you, with the reason: no Khmer voice, text that is not
+   Khmer (often a name: type it, or add it to the Glossary), or words repeated many times. Click one to go to it;
+   **↻ Voice** or **↻ Translate** does only that line again. The same lines are orange in the list and the timeline.
 4. **T Text** – text shown the whole time (channel name, episode), its corner, size and colour.
 5. **🎨 Filters** – Vivid, Warm, Cool, Cinematic, Vintage, B & W; brightness, contrast, saturation, sharpen.
 6. **✨ Effects** – **remove the subtitles and logo already in the video**: *🔍 Find the subtitles and logo* puts a
@@ -264,7 +270,7 @@ Start with a short clip to try it.
 | Subtitles already there | an English / Chinese subtitle track in the file, or the uploader's subtitles on the site, are used instead of Whisper (`lib/captions.ts`) |
 | Speech → text | whisper.cpp + `large-v3-turbo` (or medium / small). Silero VAD finds where people speak (on the voices separated from the music when possible); the speech is glued together, recognised, and every word is put back at its real time – a new line at every pause; speech that came back empty is listened to again |
 | Who speaks (AI voices) | pitch of each line (YIN, `lib/voice.ts`) → boy or girl voice |
-| Voices apart from the music | MDX-Net Kim Vocal 2 (OpenVINO, on the Intel graphics + CPU), Demucs when that is missing – in the background, so the original voices can be removed (`scripts/separate.py`, `lib/stems.ts`) |
+| Voices apart from the music | MDX-Net Kim Vocal 2 (OpenVINO, on the Intel graphics; on the CPU when there are none), Demucs when that is missing – in the background, so the original voices can be removed (`scripts/separate.py`, `lib/stems.ts`) |
 | Translate → Khmer | Google Translate, sent in batches so lines keep their context |
 | Khmer voice | Microsoft Edge neural voices via `msedge-tts`, 8 lines in parallel; pitch moved toward the original speaker; long lines spoken faster by the voice itself |
 | Sync | each line fitted into its original time slot (ffmpeg `rubberband`, or `atempo`, at most 1.6× faster), loudness follows the original, short fades against clicks |

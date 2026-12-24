@@ -21,6 +21,7 @@ import { SoundShaping, SoundSources, useLiveAudio } from "./editor/sound";
 import { Player } from "./editor/Player";
 import { Timeline } from "./editor/Timeline";
 import { LinkBox } from "./editor/link";
+import { adviceFor, Problems } from "./editor/problems";
 
 type Tab = "media" | "edit" | "voice" | "captions" | "text" | "stickers" | "filters" | "effects" | "audio" | "logo" | "thumb" | "export";
 const TABS: [Tab, string, string][] = [
@@ -91,20 +92,20 @@ function AtPlayhead({ playhead, children }: { playhead: Playhead; children: (t: 
 const CAP_GAP = 4, CAP_EST = 50, CAP_MORE = 600; // px between rows, a first guess of a row's height, px drawn beyond the view
 
 /** One line in the captions list; drawn again only when it changes itself, not when another line is typed in. */
-const CapRow = memo(function CapRow({ s, i, top, on, hit, edited, onPick, onText }: {
-  s: Segment; i: number; top: number; on: boolean; hit: boolean; edited: boolean;
+const CapRow = memo(function CapRow({ s, i, top, on, hit, edited, bad, onPick, onText }: {
+  s: Segment; i: number; top: number; on: boolean; hit: boolean; edited: boolean; bad?: string;
   onPick: (i: number, t: number) => void; onText: (i: number, km: string) => void;
 }) {
   return (
-    <div data-i={i} className={`cap ${on ? "on" : ""} ${hit ? "hit" : ""}`} style={{ top }} onClick={() => onPick(i, s.start)}>
+    <div data-i={i} className={`cap ${on ? "on" : ""} ${hit ? "hit" : ""} ${bad ? "bad" : ""}`} title={bad} style={{ top }} onClick={() => onPick(i, s.start)}>
       <span className="cap-t">{clock(s.start)}{edited && <i className="dot" />}</span>
       <textarea className="km" rows={1} value={s.km} onChange={(e) => onText(i, e.target.value)} onFocus={() => onPick(i, s.start)} />
     </div>
   );
 });
 
-function CapList({ segs, selected, find, edited, onPick, onText }: {
-  segs: Segment[]; selected: number | null; find: string; edited: Set<number>;
+function CapList({ segs, selected, find, edited, bad, onPick, onText }: {
+  segs: Segment[]; selected: number | null; find: string; edited: Set<number>; bad: Map<number, string>;
   onPick: (i: number, t: number) => void; onText: (i: number, km: string) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -182,7 +183,7 @@ function CapList({ segs, selected, find, edited, onPick, onText }: {
       <div className="cap-win" style={{ height: tops[segs.length] }}>
         {rows.map((i) => (
           <CapRow key={i} s={segs[i]} i={i} top={tops[i]} on={selected === i} hit={!!find && segs[i].km.includes(find)}
-            edited={edited.has(i)} onPick={onPick} onText={onText} />
+            edited={edited.has(i)} bad={bad.get(i)} onPick={onPick} onText={onText} />
         ))}
       </div>
     </div>
@@ -210,6 +211,7 @@ export default function Studio() {
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [offline, setOffline] = useState(false); // the app does not answer (its window was closed)
   const fileInput = useRef<HTMLInputElement>(null);
 
   // the settings being edited (live in the player); voice changes are sent by themselves, the rest on Export
@@ -281,7 +283,7 @@ export default function Studio() {
   const openJob = useCallback((id: string | null) => {
     setJobId(id); setJob(null); setSegs(null); setBaseSegs(null); setSelected(null); setSelectedPart(null);
     setEdit(DEFAULT_EDIT); setMarks({ in: null, out: null }); setSelectedCut(null); setSelectedSticker(null);
-    setView("edit"); playhead.set(0); setPollKey((k) => k + 1); setErr("");
+    setView("edit"); setOffline(false); playhead.set(0); setPollKey((k) => k + 1); setErr("");
     try { id ? localStorage.setItem("khmerDubJob", id) : localStorage.removeItem("khmerDubJob"); } catch {}
   }, [playhead]);
 
@@ -323,6 +325,7 @@ export default function Studio() {
       try {
         const j = await api<Job>(`/api/jobs/${jobId}`);
         if (stop) return;
+        setOffline(false);
         setJob(j);
         if (j.status === "queued" || j.status === "running" || j.task) timer = setTimeout(tick, 1200);
         else loadHistory();
@@ -330,7 +333,7 @@ export default function Studio() {
         if (stop) return;
         // only a project that is gone is closed; a network blip or a restarting server is tried again
         if (e instanceof ApiError && e.status === 404) openJob(null);
-        else timer = setTimeout(tick, 3000);
+        else { setOffline(true); timer = setTimeout(tick, 3000); }
       }
     };
     tick();
@@ -444,6 +447,7 @@ export default function Studio() {
   async function makeVoices(auto = false) {
     if (!jobId || acting.current) return;
     acting.current = true;
+    setErr("");
     if (!auto) videoRef.current?.pause(); // made by itself: the video keeps playing
     const body: Record<string, unknown> = settingsBody();
     if (segs) body.segments = segs.map((s, i) => ({ i, km: s.km, voice: s.voice }));
@@ -453,7 +457,7 @@ export default function Studio() {
       setPollKey((k) => k + 1);
     } catch (e) {
       setPendingExport(false); // no new voices: no export waiting for them
-      if (auto) setErr((e as Error).message); else alert((e as Error).message);
+      setErr((e as Error).message);
     } finally { acting.current = false; }
   }
 
@@ -469,6 +473,7 @@ export default function Studio() {
   /** Merge every layer into one video. Voices that changed are made first. */
   async function exportVideo() {
     if (!jobId) return;
+    setErr("");
     setTab("export");
     if (voicesChanged) { setPendingExport(true); await makeVoices(); return; }
     if (acting.current) return;
@@ -478,7 +483,7 @@ export default function Studio() {
       await api(`/api/jobs/${jobId}/render`, { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...look, mix, bgMode, edit }) });
       setPollKey((k) => k + 1);
-    } catch (e) { alert((e as Error).message); } finally { acting.current = false; }
+    } catch (e) { setErr((e as Error).message); } finally { acting.current = false; }
   }
   useEffect(() => { // export asked for while the voices were being made
     // (also when the new lines arrive after the job: until then the old ones make the voices look changed)
@@ -504,7 +509,8 @@ export default function Studio() {
   /** The first step failed: run it again (a downloaded video is not downloaded twice). */
   async function retryFirstStep() {
     if (!jobId) return;
-    try { await api(`/api/jobs/${jobId}/retry`, { method: "POST" }); setPollKey((k) => k + 1); } catch (e) { alert((e as Error).message); }
+    setErr("");
+    try { await api(`/api/jobs/${jobId}/retry`, { method: "POST" }); setPollKey((k) => k + 1); } catch (e) { setErr((e as Error).message); }
   }
 
   /** After an error: the step that failed, once more. What is finished (download, recognised speech, translated
@@ -518,12 +524,70 @@ export default function Studio() {
     return exportVideo();
   };
   const againLabel = failedExport ? "↻ Retry export" : job?.meta ? "↻ Retry Khmer voice" : "↻ Try again";
-  // (the message: projects from before voiceWarning was saved)
-  const voiceWarning = job?.status === "error" ? (job.meta && job.error) || "" : job?.status !== "done" ? "" : job.voiceWarning ?? (job.message.startsWith("No Khmer voice") ? job.message : "");
+  const voiceWarning = job?.status === "error" ? (job.meta && job.error) || "" : "";
+  // Lines with a problem, looked up by the server in the files. One edited since is on its way to a new voice; one
+  // whose text was emptied or put right in the editor is no longer a problem.
+  const issues = useMemo(() => (ready ? job?.issues ?? [] : []).filter((x) => !edited.has(x.line)), [ready, job?.issues, edited]);
+  const bad = useMemo(() => new Map(issues.map((x) => [x.line, x.why])), [issues]);
+  const missing = issues.filter((x) => x.kind === "voice");
+  /** The voice of one line once more; the others are not touched. */
+  async function retryVoice(line: number) {
+    if (!jobId || acting.current) return;
+    acting.current = true;
+    setErr("");
+    try {
+      await api(`/api/jobs/${jobId}/voice`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ lines: [line] }) });
+      setPollKey((k) => k + 1);
+    } catch (e) { setErr((e as Error).message); } finally { acting.current = false; }
+  }
+  /** One line translated again; it goes into the line like typed text, so its voice follows by itself. */
+  const [translating, setTranslating] = useState<number | null>(null);
+  async function retryText(line: number) {
+    if (!jobId || !segs?.[line] || translating !== null) return;
+    const id = jobId, was = segs[line].km;
+    setTranslating(line); setErr("");
+    try {
+      const { km } = await api<{ km: string }>(`/api/jobs/${id}/translate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: segs[line].text }) });
+      // not over something typed meanwhile, nor into another project
+      if (openId.current === id) setSegs((ss) => ss && ss.map((x, k) => (k === line && x.km === was ? { ...x, km } : x)));
+    } catch (e) { setErr(`Line ${line + 1}: ${(e as Error).message}`); } finally { setTranslating(null); }
+  }
+  const stageName = STEPS.find(([k]) => k === job?.stage)?.[1];
+  const errorTitle = job?.message === "Stopped" ? "Stopped" : stageName && job?.stage !== "done" ? `“${stageName}” failed` : "Something went wrong";
+  const advice = job?.status === "error" && job.error ? adviceFor(job.error) : null;
+
+  // the time left of a long step, from how fast it went so far (measured again for every step)
+  const pace = useRef({ key: "", at: 0, from: 0 });
+  const timeLeft = (() => {
+    if (!working || !job) return "";
+    const key = `${job.id}:${job.stage}:${job.message.replace(/[\d.]+/g, "")}`, p = pace.current, now = Date.now();
+    if (p.key !== key || job.progress < p.from) { pace.current = { key, at: now, from: job.progress }; return ""; }
+    const did = job.progress - p.from, took = (now - p.at) / 1000;
+    if (did < 0.03 || took < 8) return "";
+    const s = (took / did) * (1 - job.progress);
+    return s < 60 ? "less than a minute left in this step" : `about ${Math.round(s / 60)} min left in this step`;
+  })();
+  // the browser tab tells how far it is, so you can work elsewhere meanwhile
+  const tabTitle = !job ? "" : working ? `${Math.round(job.progress * 100)}% ` : job.status === "error" ? "⚠ " : issues.length ? `⚠ ${issues.length} ` : "✓ ";
+  useEffect(() => { document.title = `${tabTitle}Khmer AI Dubber`; }, [tabTitle]);
+
+  /** Ends what the project is doing now; finished work is kept, and the next project in the queue starts. */
+  const [stopping, setStopping] = useState(false);
+  async function stopNow() {
+    if (!jobId || stopping) return;
+    setStopping(true);
+    setPendingExport(false);
+    try { await api(`/api/jobs/${jobId}/stop`, { method: "POST" }); setPollKey((k) => k + 1); loadHistory(); }
+    catch (e) { setErr((e as Error).message); } finally { setStopping(false); }
+  }
+  const stopButton = <button type="button" className="btn ghost" disabled={stopping} onClick={stopNow} title="Stops this project; finished work is kept">{stopping ? "Stopping…" : "■ Stop"}</button>;
+  const deleteButton = job && <button type="button" className="btn ghost danger" onClick={() => removeJob(job.id)} title="Deletes this project and all its files">🗑 Delete</button>;
 
   async function removeJob(id: string) {
-    if (!confirm("Delete this project and all its files?")) return;
-    try { await api(`/api/jobs/${id}`, { method: "DELETE" }); if (id === jobId) openJob(null); loadHistory(); } catch (e) { alert((e as Error).message); }
+    const h = id === jobId && job ? job : history.find((x) => x.id === id);
+    const busyNow = h?.status === "queued" || h?.status === "running";
+    if (!confirm(busyNow ? "This project is still working. Stop it and delete it with all its files?" : "Delete this project and all its files?")) return;
+    try { await api(`/api/jobs/${id}`, { method: "DELETE" }); if (id === jobId) openJob(null); loadHistory(); } catch (e) { setErr((e as Error).message); }
   }
 
   // ---------------------------------------------------------------- player
@@ -667,7 +731,9 @@ export default function Studio() {
           <button type="button" className="btn ghost sm" disabled={i === 0} onClick={() => { setSelected(i - 1); seek(segs[i - 1].start); }}>↑ Previous</button>
           <button type="button" className="btn ghost sm" disabled={i === segs.length - 1} onClick={() => { setSelected(i + 1); seek(segs[i + 1].start); }}>↓ Next</button>
         </div>
-        <label className="f">Original</label>
+        {bad.has(i) && !edited.has(i) && <div className="err">⚠ {bad.get(i)}</div>}
+        <div className="row between"><label className="f">Original</label>
+          <button type="button" className="btn ghost sm" disabled={translating !== null} onClick={() => retryText(i)} title="Translates this line again; Ctrl+Z brings the old text back">{translating === i ? "Translating…" : "↻ Translate again"}</button></div>
         <div className="orig-text">{s.text}</div>
         <label className="f">Khmer</label>
         <textarea className="km" rows={4} value={s.km} onChange={(e) => setLine(i, { km: e.target.value })} />
@@ -742,7 +808,7 @@ export default function Studio() {
                   <span>{h.meta?.title || h.title || h.id}</span>
                   <small>{h.meta ? `${clock(h.meta.duration)} · ` : ""}{h.status === "done" ? "ready" : h.status}</small>
                 </button>
-                {h.status !== "queued" && h.status !== "running" && <button type="button" className="del" title="Delete" onClick={() => removeJob(h.id)}>✕</button>}
+                <button type="button" className="del" title="Delete (a project still working is stopped first)" onClick={() => removeJob(h.id)}>✕</button>
               </div>
             ))}
           </div>
@@ -791,7 +857,9 @@ export default function Studio() {
                 </div>
                 <Glossary segs={segs} onSegs={setSegs} />
               </div>
-              <CapList segs={segs} selected={selected} find={find} edited={edited} onPick={pickLine} onText={setLineText} />
+              <Problems issues={issues} segs={segs} busy={!!working || voicesChanged && job?.status === "done"} selected={selected} translating={translating}
+                onPick={pickLine} onVoice={retryVoice} onVoices={() => makeVoices()} onText={retryText} />
+              <CapList segs={segs} selected={selected} find={find} edited={edited} bad={bad} onPick={pickLine} onText={setLineText} />
             </>
           )}
         </div>
@@ -816,11 +884,12 @@ export default function Studio() {
           <div className="steps">
             {STEPS.filter(([k]) => (k !== "download" || job.opts.url) && (!editOnly || ["download", "extract", "mux", "done"].includes(k))).map(([k, label]) => {
               const i = STEPS.findIndex((x) => x[0] === k), cur = STEPS.findIndex((x) => x[0] === job.stage);
-              return <span key={k} className={job.status === "done" || i < cur ? "done" : i === cur ? "cur" : ""}>{label}</span>;
+              return <span key={k} className={job.status === "done" || i < cur ? "done" : i === cur ? (job.status === "error" ? "bad" : "cur") : ""}>{label}</span>;
             })}
           </div>
           {job.opts.trim && <small className="note">Cut: {clock(job.opts.trim.from)} – {job.opts.trim.to ? clock(job.opts.trim.to) : "end"}</small>}
-          {job.status === "error" && <div className="err">{job.error}</div>}
+          {timeLeft && <small className="note">{timeLeft}</small>}
+          {job.status === "error" && <><div className="err">{job.error}</div>{advice && <small className="advice">{advice}</small>}</>}
         </div>
       ) : (
         <div className="pane">
@@ -890,13 +959,16 @@ export default function Studio() {
   let primary: React.ReactNode;
   if (!job) primary = mode === "batch" ? <span className="note">Start the batch on the left</span>
     : <button type="button" className="btn" disabled={busy} onClick={start}>{uploadPct !== null ? `Uploading ${uploadPct}%` : projectMode === "edit" ? "▶ Open in the editor" : "▶ Start dubbing"}</button>;
-  else if (working) primary = <button type="button" className="btn" disabled>{Math.round(job.progress * 100)}% · {job.message.slice(0, 38)}</button>;
+  else if (working) primary = <>{stopButton}<button type="button" className="btn" disabled>{Math.round(job.progress * 100)}% · {job.message.slice(0, 38)}</button></>;
   else if (job.status === "review") primary = <button type="button" className="btn" onClick={() => makeVoices()}>🗣 Generate Khmer voice</button>;
-  else if (job.status === "error") primary = <button type="button" className="btn" onClick={tryAgain} title="Continues where it stopped: finished work is kept">{againLabel}</button>;
+  else if (job.status === "error") primary = <>{deleteButton}<button type="button" className="btn" onClick={tryAgain} title="Continues where it stopped: finished work is kept">{againLabel}</button></>;
   else primary = (
     <>
-      {voiceWarning && !voicesChanged && !editOnly && (
-        <button type="button" className="btn ghost" onClick={() => makeVoices()} title="Makes only the lines that have no Khmer voice yet">↻ Retry failed voices</button>
+      {issues.length > 0 && !editOnly && (
+        <button type="button" className="btn ghost" onClick={() => setTab("captions")} title="Shows each line and what is wrong with it">⚠ {issues.length} {issues.length > 1 ? "lines" : "line"}</button>
+      )}
+      {missing.length > 0 && !voicesChanged && !editOnly && (
+        <button type="button" className="btn retry" onClick={() => makeVoices()} title="Makes only these voices; all others are kept as they are">↻ Retry {missing.length} missing {missing.length > 1 ? "voices" : "voice"}</button>
       )}
       {voicesChanged && (
         <button type="button" className="btn ghost" onClick={() => makeVoices()} title="Voice changes are applied by themselves in a moment; this does it right now">
@@ -908,12 +980,13 @@ export default function Studio() {
 
   const placeholder = job ? (
     <div className="stage-msg">
-      {job.status === "error" ? <><b>Something went wrong</b><div className="err">{job.error}</div>
-        <button type="button" className="btn" onClick={tryAgain}>{againLabel}</button>
+      {job.status === "error" ? <><b>{errorTitle}</b>{advice && <div className="advice">{advice}</div>}<div className="err">{job.error}</div>
+        <div className="stage-actions"><button type="button" className="btn" onClick={tryAgain}>{againLabel}</button>{deleteButton}</div>
         <small className="note">Continues where it stopped – finished work is kept.</small></> : <>
         <b>{job.message || "Working…"}</b>
         <div className="bar"><i style={{ width: `${job.progress * 100}%` }} /></div>
-        <small className="note">The video appears here as soon as it is ready.</small></>}
+        <small className="note">{timeLeft ? `${timeLeft[0].toUpperCase()}${timeLeft.slice(1)}. ` : ""}The video appears here as soon as it is ready.</small>
+        <div className="stage-actions">{stopButton}{deleteButton}</div></>}
     </div>
   ) : mode === "file" ? (
     <button type="button" className="stage-drop" onClick={() => fileInput.current?.click()}
@@ -940,9 +1013,16 @@ export default function Studio() {
               <button type="button" className="btn ghost sm" disabled={!hist.current.future.length} onClick={redo} title="Redo (Ctrl+Y)">↷</button>
             </span>
           )}
-          <span className="err" title={err || voiceWarning}>{err || (voiceWarning.length > 160 ? `${voiceWarning.slice(0, 160)}…` : voiceWarning)}</span>{primary}
+          <span className="err" title={voiceWarning}>{voiceWarning.length > 90 ? `${voiceWarning.slice(0, 90)}…` : voiceWarning}</span>{primary}
         </div>
       </header>
+
+      {(err || offline) && (
+        <div className="toast" role="alert">
+          <span>{offline ? "The app does not answer. If its window was closed, run start.cmd again - this page then goes on by itself." : <>{err}{adviceFor(err) && <small>{adviceFor(err)}</small>}</>}</span>
+          {!offline && <button type="button" aria-label="Close" onClick={() => setErr("")}>✕</button>}
+        </div>
+      )}
 
       <nav className="rail">
         {TABS.filter(([k]) => !editOnly || !DUB_TABS.includes(k)).map(([k, icon, name]) => (
@@ -956,7 +1036,7 @@ export default function Studio() {
           logoUrl={brand?.logo?.url ?? null} videoRef={videoRef} onPlay={audio.start} onTime={onTime} onDuration={onDuration}
           jobId={job?.meta ? job.id : undefined} placeholder={placeholder}
           edit={edit} onEdit={setEdit} selectedSticker={selectedSticker} onSelectSticker={pickStickerOnPicture}
-          editAreas={tab === "effects"} />
+          editAreas={tab === "effects"} onError={setErr} />
       </main>
 
       <aside className="panel right">
@@ -967,7 +1047,7 @@ export default function Studio() {
       {handle("left")}{handle("right")}{handle("bottom")}
 
       <footer className="bottom">
-        <Timeline duration={duration || job?.meta?.duration || 0} playhead={playhead} onSeek={seek} segs={segs} edited={edited}
+        <Timeline duration={duration || job?.meta?.duration || 0} playhead={playhead} onSeek={seek} segs={segs} edited={edited} bad={bad}
           selected={selected} onSelect={pickLineInTimeline}
           parts={mix.parts} selectedPart={selectedPart} onSelectPart={pickPart}
           trim={!job && src ? trim : null} onTrim={setTrim}

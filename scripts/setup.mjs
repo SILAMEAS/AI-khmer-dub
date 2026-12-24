@@ -392,11 +392,16 @@ if (!fs.existsSync(path.join(bin, "aria2c.exe"))) {
 step("Speech recognition models");
 fs.mkdirSync(models, { recursive: true });
 const HF = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
-const MODELS = { best: "ggml-large-v3-turbo-q5_0.bin", balanced: "ggml-medium-q5_0.bin", fast: "ggml-small-q5_1.bin" };
+const MODELS = { best: "ggml-large-v3-turbo-q8_0.bin", balanced: "ggml-medium-q5_0.bin", fast: "ggml-small-q5_1.bin" };
+const OLD_BEST = "ggml-large-v3-turbo-q5_0.bin"; // replaced by the q8 version: faster and more accurate
 await download("https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin",
   path.join(models, "ggml-silero-v5.1.2.bin"), "VAD model (skips music and silence)");
 for (const m of args.includes("--all") ? Object.values(MODELS) : [MODELS.best]) {
-  await download(`${HF}/${m}`, path.join(models, m), m);
+  try { await download(`${HF}/${m}`, path.join(models, m), m); } catch (e) {
+    // the version used before does the same work, only slower: the app goes on with it, and it is tried again whenever setup runs
+    if (m !== MODELS.best || !fs.existsSync(path.join(models, OLD_BEST))) throw e;
+    console.log(`  ${m} could not be downloaded (${e.message}) - using ${OLD_BEST} for now`);
+  }
 }
 
 // ---------------------------------------------------------------- 5-6. removing the original voices (Python)
@@ -589,6 +594,26 @@ if (wantSeparation) {
     }
     if (!sepBroken) ok("Python packages");
   }
+  // A current OpenCL.dll for the separation on Intel graphics, used by it alone (see OPENCL in scripts/separate.py):
+  // the one in Windows can be years old, whatever the graphics driver's age. Without it the CPU does the work.
+  if (process.platform === "win32" && process.arch === "x64" && !sepBroken) {
+    const V = "v2026.12.21", SUM = "841b4cbdeb0933a41563cdf52dc36147b89abb713c11f5ba6248d7b03f891537";
+    const dir = path.join(py, "opencl"), dll = path.join(dir, "OpenCL.dll");
+    if (!fs.existsSync(dll)) {
+      const zip = path.join(py, "opencl.zip"), out = path.join(py, "opencl.tmp");
+      try {
+        await download(`https://github.com/KhronosGroup/OpenCL-SDK/releases/download/${V}/OpenCL-SDK-${V}-Win-x64.zip`, zip, "OpenCL (Intel graphics)");
+        if (createHash("sha256").update(fs.readFileSync(zip)).digest("hex") !== SUM) throw new Error("the download is damaged");
+        fs.rmSync(out, { recursive: true, force: true });
+        fs.mkdirSync(out, { recursive: true });
+        unzip(zip, out);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.copyFileSync(path.join(out, `OpenCL-SDK-${V}-Win-x64`, "bin", "OpenCL.dll"), dll);
+        ok("OpenCL for Intel graphics");
+      } catch (e) { console.warn(`  ! No OpenCL (${e.message}): voices are separated on the CPU, which is slower`); }
+      for (const p of [zip, out]) fs.rmSync(p, { recursive: true, force: true });
+    }
+  }
   if (!sepBroken) try {
     console.log("  Separation models (MDX-Net Kim Vocal 2, Demucs)...");
     sh(venvPy, [path.join(root, "scripts", "separate.py"), "download", "-", "-"]);
@@ -648,9 +673,9 @@ if (!appRunning) {
     .concat(["whisper", "node", ".yt-dlp-checked"]), "not used by the app");
 }
 // speech models: the three sizes the app offers and the VAD model; any other ggml file is another version
-keepOnly(models, [...Object.values(MODELS), "ggml-silero-v5.1.2.bin", "hf", "mdx", "torch"], "not used by the app");
+keepOnly(models, [...Object.values(MODELS), ...(fs.existsSync(path.join(models, MODELS.best)) ? [] : [OLD_BEST]), "ggml-silero-v5.1.2.bin", "hf", "mdx", "torch"], "not used by the app");
 keepOnly(path.join(models, "mdx"), ["Kim_Vocal_2.onnx", "cache"], "not used by the app");
-keepOnly(path.join(root, "py"), ["python", "venv", "tmp", "cache"], "not used by the app"); // (src/: voice cloning's code)
+keepOnly(path.join(root, "py"), ["python", "venv", "tmp", "cache", "opencl"], "not used by the app"); // (src/: voice cloning's code)
 
 // voice models (Hugging Face cache): when a model is updated, the old version stays next to the new one
 // (not while the app runs: it may be downloading a model into there right now)

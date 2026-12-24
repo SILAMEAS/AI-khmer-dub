@@ -14,6 +14,7 @@
  */
 import { fs, fsp, path } from "./rt";
 import { BIN, JOBS_DIR, probeDuration, run, tool } from "./tools";
+import { forEveryone, orStop, stopSignal } from "./stop";
 import { BRANDING_DIR } from "./branding";
 
 export type Report = (stage: string, frac: number, msg: string) => void;
@@ -70,7 +71,7 @@ export function updateYtDlp(report?: Report): Promise<void> {
   updating ??= (async () => {
     report?.("download", 0, "Updating the video downloader");
     try {
-      await run(tool("yt-dlp"), ["-U"]);
+      await forEveryone(() => run(tool("yt-dlp"), ["-U"]));
       await fsp.writeFile(CHECKED, new Date().toISOString());
     } catch (e) { console.error("yt-dlp update failed", e); }
   })().finally(() => { updating = undefined; });
@@ -261,7 +262,11 @@ export type Downloaded = {
  */
 export async function download(url: string, jd: string, report: Report, maxRes = 1080): Promise<Downloaded> {
   const stop = new AbortController();
-  const end = markActive(jd);
+  // the job was stopped: the same as cancelling the download
+  const job = stopSignal(), halt = () => stop.abort("the job was stopped");
+  if (job?.aborted) halt(); else job?.addEventListener("abort", halt, { once: true });
+  const ended = markActive(jd);
+  const end = () => { job?.removeEventListener("abort", halt); ended(); };
   try {
     const pre = takePrefetch(url);
     if (pre) await adopt(pre, jd, report); // the sound may already be here: it started when the link was pasted
@@ -328,7 +333,7 @@ async function fetchLink(url: string, jd: string, report: Report, maxRes: number
   const follow = () => own.abort(signal?.reason);
   if (signal?.aborted) follow(); else signal?.addEventListener("abort", follow, { once: true });
   const net = networkSettings();
-  await updateYtDlp(report);
+  await orStop(updateYtDlp(report));
   const captions = path.join(jd, CAPTIONS_DIR);
   await fsp.mkdir(captions, { recursive: true });
   const host = hostOf(url);
@@ -640,7 +645,10 @@ function takePrefetch(url: string): Prefetch | undefined {
 async function adopt(p: Prefetch, jd: string, report: Report) {
   p.forward = report;
   if (!p.ready && !p.error) report("download", p.progress, `${p.message} (started when the link was pasted)`);
-  await p.done;
+  const halt = () => p.stop.abort("the job was stopped"), job = stopSignal();
+  if (job?.aborted) halt(); else job?.addEventListener("abort", halt, { once: true });
+  await p.done; // ends early when the job is stopped; what came down is moved all the same, for a later try
+  job?.removeEventListener("abort", halt);
   p.forward = undefined;
   // moved (copied when the job folder is on another drive), keeping the times: info.json's age says if it's still good
   const move = (from: string, to: string) => fsp.rename(from, to)

@@ -13,11 +13,11 @@ const RATIO: Record<Exclude<OutOpts["aspect"], "original">, number> = { "16:9": 
 const SAMPLE = "សួស្តី! នេះជាចំណងជើងខ្មែរ។", SAMPLE_ORIGINAL = "Hello! These are Khmer subtitles.";
 
 export const Player = memo(function Player({ src, finalSrc, view, onView, look, onLook, segs, logoUrl, videoRef, onPlay, onTime, onDuration,
-  jobId, placeholder, edit, onEdit, selectedSticker, onSelectSticker, editAreas = false }: {
+  jobId, placeholder, edit, onEdit, selectedSticker, onSelectSticker, editAreas = false, onError }: {
   src: string | null; finalSrc: string | null; view: "edit" | "final"; onView: (v: "edit" | "final") => void;
   look: Look; onLook: (l: Look) => void; segs: Segment[] | null; logoUrl: string | null;
   videoRef: React.RefObject<HTMLVideoElement | null>; onPlay: () => void; onTime: (t: number) => void; onDuration: (d: number) => void;
-  jobId?: string; placeholder?: React.ReactNode;
+  jobId?: string; placeholder?: React.ReactNode; onError: (message: string) => void;
   edit: EditOpts; onEdit: (e: EditOpts) => void; selectedSticker: string | null; onSelectSticker: (id: string | null) => void;
   /** the band over the old subtitles and the logo boxes can be dragged (while their panel is open) */
   editAreas?: boolean;
@@ -174,7 +174,7 @@ export const Player = memo(function Player({ src, finalSrc, view, onView, look, 
         body: JSON.stringify({ sub: s, logo: lg, out, fx, edit, t }) });
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
       setStill(URL.createObjectURL(await r.blob()));
-    } catch (e) { alert((e as Error).message); } finally { setStillBusy(false); }
+    } catch (e) { onError((e as Error).message); } finally { setStillBusy(false); }
   }
 
   return (

@@ -23,6 +23,7 @@ import { timeWords } from "./words";
 import { findCaptions } from "./captions";
 import { download, reusableInput } from "./download";
 import { ttsAgent } from "./net";
+import { allOrStop, checkStop, killOnStop, orStop, stopSignal } from "./stop";
 import { BACKGROUND, VOCALS, separate, separationAvailable, stemsReady } from "./stems";
 
 export const VOICES = { male: "km-KH-PisethNeural", female: "km-KH-SreymomNeural" } as const;
@@ -46,11 +47,14 @@ const MATCH = 0.6;        // move this share of the way from the AI voice's pitc
 const MAX_TTS_RATE = 60;  // to fit a long line, let the voice itself talk at most this much faster (%)
 const MP3_BYTES_PER_SEC = 96000 / 8;
 const VOICE_DB = -17;     // average loudness of the dub (dBFS RMS)
+// best: the q8 version is bigger than q5 but faster on the processor (107 s -> 83 s for the same speech on an i7-12700)
+// and closer to the uncompressed model's text (1.5% of the characters differ, q5: 3.5%)
 const MODELS: Record<string, string> = {
-  best: "ggml-large-v3-turbo-q5_0.bin",
+  best: "ggml-large-v3-turbo-q8_0.bin",
   balanced: "ggml-medium-q5_0.bin",
   fast: "ggml-small-q5_1.bin",
 };
+const OLD_BEST = "ggml-large-v3-turbo-q5_0.bin"; // used until setup has downloaded the new one
 const VAD_MODEL = "ggml-silero-v5.1.2.bin";
 const MAX_SPEEDUP = 1.6; // never speed a Khmer line up more than this
 const GAP = 0.05;        // seconds of silence kept between dubbed lines
@@ -241,7 +245,8 @@ function trimSilence(a: Float32Array, thr = 0.008): Float32Array {
   return a.subarray(Math.max(s - Math.round(0.02 * SR), 0), Math.min(e + Math.round(0.06 * SR), a.length));
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** A wait that ends at once (Stopped) when the job is stopped. */
+const sleep = (ms: number) => orStop(new Promise((r) => setTimeout(r, ms)));
 
 // ---------------------------------------------------------------- stage 1: input
 
@@ -418,7 +423,7 @@ function toLines(json: WhisperJson, map: TimeMap): RawLine[] {
 async function transcribe(wav: string, jd: string, lang: string, quality: string, report: Report, also = "") {
   let model = path.join(MODELS_DIR, MODELS[quality] ?? MODELS.best);
   if (!fs.existsSync(model)) {
-    const any = Object.values(MODELS).map((m) => path.join(MODELS_DIR, m)).find((m) => fs.existsSync(m));
+    const any = [OLD_BEST, ...Object.values(MODELS)].map((m) => path.join(MODELS_DIR, m)).find((m) => fs.existsSync(m));
     if (!any) throw new Error("No Whisper model found - run: npm run setup");
     model = any;
   }
@@ -508,7 +513,8 @@ const ENDPOINTS = ["clients5.google.com", "translate.googleapis.com", "translate
     try {
       const res = await fetch(`https://${host}/translate_a/t?client=dict-chrome-ex&sl=${src}&tl=km`, {
         method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
-        body: new URLSearchParams({ q: text }), signal: AbortSignal.timeout(30_000) });
+        body: new URLSearchParams({ q: text }),
+        signal: AbortSignal.any([AbortSignal.timeout(30_000), ...(stopSignal() ? [stopSignal()!] : [])]) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       // sl=auto answers [[text, detectedLang]], a fixed source answers [text]
@@ -534,6 +540,7 @@ async function googleTranslate(text: string, src: string, strict = false): Promi
   let lastErr: unknown, lastOut = "";
   for (let attempt = 0; attempt < 3; attempt++) {
     for (const call of ENDPOINTS) {
+      checkStop();
       try {
         const out = (await call(text, src)).trim();
         if (!strict || !notKhmer(out)) return out;
@@ -580,7 +587,14 @@ async function translate(segs: Segment[], srcLang: string, report: Report, saved
   };
 
   let done = segs.filter((s) => s.km).length;
-  for (const chunk of chunks) {
+  // a few chunks at once: each is its own request with its own lines, so the text is the same as one after the other
+  let next = 0, failure: unknown;
+  const worker = async () => {
+    while (next < chunks.length && !failure) {
+      try { await one(chunks[next++]); } catch (e) { failure ??= e; }
+    }
+  };
+  const one = async (chunk: number[]) => {
     await put(chunk);
     // lines handed back untranslated (no Khmer in them): once more on their own
     for (const i of chunk) if (notKhmer(segs[i].km)) segs[i].km = await googleTranslate(source(segs[i]), src, true);
@@ -588,7 +602,9 @@ async function translate(segs: Segment[], srcLang: string, report: Report, saved
     done += chunk.length;
     saved();
     report("translate", done / segs.length, `Translating to Khmer ${done}/${segs.length}`);
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(3, chunks.length) }, worker)); // all have ended before a failure is told
+  if (failure) throw failure;
 }
 
 /** Who is speaking each line: pitch and loudness of the original voice, and boy or girl for the dub. */
@@ -749,9 +765,9 @@ async function synth(tts: MsEdgeTTS, text: string, rate: number, pitch = 0): Pro
   read.catch(() => {}); // after a timeout it may still fail; that is no longer anyone's concern
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await Promise.race([read, new Promise((_, reject) => {
+    await orStop(Promise.race([read, new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error("The Khmer voice did not answer")), 60_000);
-    })]);
+    })]));
   } finally { clearTimeout(timer); }
   return Buffer.concat(parts);
 }
@@ -764,11 +780,55 @@ async function newTts(voice: Voice): Promise<MsEdgeTTS> {
 
 /**
  * Microsoft's voice service closes the connection without any sound for a good part of the requests (measured: up to
- * half of them, whatever the number at once), and accepts the same line a moment later. With only 4 tries some lines
- * of every long video stayed without a voice.
+ * half of them, at bad times 80%, whatever the number at once), and accepts the same line a moment later. With 4 tries
+ * some lines of every long video stayed without a voice; at 80% refused, 14 tries still lose 4 lines in 100, 30 tries 1 in 800.
  */
 const refused = (reason: string) => /Stream closed before|sent no sound/.test(reason);
-const SAY_TRIES = 14;
+const speakable = (text: string) => /[\p{L}\p{N}]/u.test(text);
+/** Something wrong with one line (from 0): it has no Khmer voice, or its text is not Khmer; `why` in plain words. */
+export type Issue = { line: number; kind: "voice" | "text" | "heard"; why: string };
+const WHY_FILE = "why.json"; // in tts/: why the voice service failed for a line, by line number
+
+/** The lines to look at. `voices`: also those without a voice (or with one made from another text). */
+export function lineIssues(jd: string, voices: boolean): Issue[] {
+  let segs: Segment[];
+  try { segs = loadSegments(jd); } catch { return []; } // not recognised yet
+  const dir = path.join(jd, "tts");
+  let why: Record<string, string> = {};
+  try { why = JSON.parse(fs.readFileSync(path.join(dir, WHY_FILE), "utf8")); } catch { /* none failed */ }
+  const voiced = (i: number, km: string) => {
+    try { return fs.existsSync(path.join(dir, `${i}.mp3`)) && JSON.parse(fs.readFileSync(path.join(dir, `${i}.key`), "utf8"))[0] === km.trim(); }
+    catch { return false; }
+  };
+  // Whisper can get stuck and write the same words over and over: said so, as only a person can tell what was said
+  const words = segs.map((s) => s.text.replace(/[^\p{L}\p{N}]+/gu, ""));
+  const stuck = (i: number) => /(.{2,40}?)\1{5,}/u.test(words[i])
+    || (words[i].length > 1 && words[i] !== words[i - 1] && [1, 2, 3, 4].every((k) => words[i + k] === words[i]));
+  return segs.flatMap((s, i): Issue[] => {
+    if (!s.km.trim() || !speakable(s.km)) return []; // emptied on purpose, or nothing to say in it
+    if (notKhmer(s.km)) return [{ line: i, kind: "text", why: `Not Khmer: “${s.km.trim().slice(0, 40)}”. For a name, type it in Khmer or add it to the Glossary` }];
+    if (stuck(i)) return [{ line: i, kind: "heard", why: "The same words many times in a row: listen whether that is really said" }];
+    return voices && !voiced(i, s.km) ? [{ line: i, kind: "voice", why: `No Khmer voice: ${why[i] ?? "it was not made yet"}` }] : [];
+  });
+}
+
+/** Why a voice request failed, in plain words. */
+function plainReason(reason: string): string {
+  if (refused(reason)) return "Microsoft's voice service was busy";
+  if (/\b403\b/.test(reason)) return "Microsoft refused the app's voice library - close the app and run start.cmd to update it";
+  if (/did not answer|timed out/i.test(reason)) return "Microsoft's voice service did not answer";
+  if (/ENOTFOUND|EAI_AGAIN|ECONNRE|ETIMEDOUT|ENETUNREACH|WebSocket/i.test(reason)) return "no connection to Microsoft's voice service - check the internet";
+  return reason;
+}
+
+/** One line translated again, with the glossary, as translate() does it. */
+export async function translateLine(text: string, language: string): Promise<string> {
+  const src = language === "zh" ? "zh-CN" : language === "en" ? "en" : "auto", glossary = loadGlossary();
+  const km = applyGlossary(await googleTranslate(applyGlossary(text.replace(/\n/g, " "), glossary), src, true), glossary);
+  if (notKhmer(km)) throw new Error("Google Translate gave this line back without Khmer (often so for a name): type it in Khmer, or add it to the Glossary");
+  return km;
+}
+const SAY_TRIES = 30;
 const NUDGE = [[0, 0], [1, 0], [0, 2], [2, 0], [0, -2]]; // speed (%), pitch (Hz)
 
 /** SSML pitch offset (Hz) that moves the AI voice part of the way toward the speaker's own pitch. */
@@ -786,8 +846,10 @@ const lineVoice = (s: Segment, choice: VoiceChoice): Voice => (choice === "auto"
 /**
  * Khmer voice for every line. A line made before with the same text, voice, speed and pitch is kept
  * (tts/<i>.key remembers what it was made from), so after editing a few lines only those are made again.
+ * `only`: just these lines, the others are left as they are, also when they have no voice.
  */
-async function ttsAll(segs: Segment[], opts: Opts, duration: number, dir: string, report: Report): Promise<{ failed: number[]; reason: string }> {
+async function ttsAll(segs: Segment[], opts: Opts, duration: number, dir: string, report: Report,
+                      only?: number[]): Promise<{ failed: number[]; reason: string }> {
   await fsp.mkdir(dir, { recursive: true });
   const all = segs.map((s, i) => {
     const voice = lineVoice(s, opts.voice);
@@ -801,9 +863,11 @@ async function ttsAll(segs: Segment[], opts: Opts, duration: number, dir: string
   for (const x of all) { // a line emptied since: nothing may be left of its old voice
     if (!x.text) for (const f of [`${x.i}.mp3`, `${x.i}.key`]) await fsp.rm(path.join(dir, f), { force: true });
   }
-  const items = all.filter((x) => x.text && !(fs.existsSync(path.join(dir, `${x.i}.mp3`))
+  const items = all.filter((x) => x.text && (!only || only.includes(x.i)) && !(fs.existsSync(path.join(dir, `${x.i}.mp3`))
     && fs.existsSync(keyFile(x.i)) && fs.readFileSync(keyFile(x.i), "utf8") === x.key));
-  const kept = all.filter((x) => x.text).length - items.length;
+  const kept = all.filter((x) => x.text && (!only || only.includes(x.i))).length - items.length;
+  let why: Record<string, string> = {}; // of the lines that failed; those made since are taken out
+  try { why = JSON.parse(fs.readFileSync(path.join(dir, WHY_FILE), "utf8")); } catch { /* none */ }
   if (kept) report("tts", 0, `Keeping ${kept} Khmer lines already made`);
   let next = 0, done = 0;
   const failed: number[] = [];
@@ -816,26 +880,31 @@ async function ttsAll(segs: Segment[], opts: Opts, duration: number, dir: string
   const worker = async () => {
     const conns = new Map<Voice, MsEdgeTTS>();
     const conn = async (v: Voice) => conns.get(v) ?? conns.set(v, await newTts(v)).get(v)!;
+    let mine = ""; // why this worker's line failed (`reason` is the last failure of any of them)
     const say = async (v: Voice, text: string, rate: number, pitch: number) => {
-      if (!/[\p{L}\p{N}]/u.test(text)) return null; // nothing to say in it
+      mine = "there is nothing to say in it";
+      if (!speakable(text)) return null; // nothing to say in it
       let offline = 0;
       for (let attempt = 0; attempt < SAY_TRIES; attempt++) {
+        checkStop();
         // The same request can be refused again and again; a slightly different one (not audible) then goes through.
         const [dr, dp] = attempt < 3 ? [0, 0] : NUDGE[attempt % NUDGE.length];
         try {
           const mp3 = await synth(await conn(v), text, rate + dr, pitch + dp);
           if (mp3.length) return mp3;
-          reason = "The voice service sent no sound";
-        } catch (e) { reason = reasonOf(e); } // reconnect and retry below
+          mine = reason = "The voice service sent no sound";
+        } catch (e) { mine = reason = reasonOf(e); } // reconnect and retry below
         conns.get(v)?.close();
         conns.delete(v);
-        if (refused(reason)) { await sleep(300); continue; } // the service answers, only not this time: ask again
+        if (refused(mine)) { await sleep(300); continue; } // the service answers, only not this time: ask again
         if (++offline === 4) return null;
         await sleep(2000 * offline);
       }
       return null;
     };
+    try {
     while (next < items.length && !dead()) {
+      checkStop();
       const { i, text, voice, slot, pitch, key } = items[next++];
       const file = path.join(dir, `${i}.mp3`);
       // the old voice of this line goes first: it no longer matches the text
@@ -856,14 +925,16 @@ async function ttsAll(segs: Segment[], opts: Opts, duration: number, dir: string
         }
         await fsp.writeFile(keyFile(i), key, "utf8");
         made++; streak = 0;
-      } else { failed.push(i); streak++; }
+        delete why[i];
+      } else { failed.push(i); streak++; why[i] = plainReason(mine); }
       report("tts", ++done / items.length, `Generating Khmer voice ${done}/${items.length}`);
     }
-    for (const c of conns.values()) c.close();
+    } finally { for (const c of conns.values()) c.close(); }
   };
   // the voices come from Microsoft's servers: more requests at once mostly means less waiting
-  await Promise.all(Array.from({ length: Math.min(12, items.length) }, worker));
-  for (const x of items.slice(next)) failed.push(x.i); // not tried any more
+  await allOrStop(Array.from({ length: Math.min(12, items.length) }, worker));
+  for (const x of items.slice(next)) { failed.push(x.i); why[x.i] = plainReason(reason); } // not tried any more
+  await fsp.writeFile(path.join(dir, WHY_FILE), JSON.stringify(why), "utf8");
   if (items.length && !kept && !made && dead()) {
     throw new Error(`The Khmer voice service (Microsoft) could not be used: ${reason}. `
       + (/\b403\b/.test(reason)
@@ -1014,11 +1085,12 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
   let next = 0;
   const run = async () => {
     while (next < items.length) {
+      checkStop();
       const k = next++;
       out[k] = await fn(items[k]);
     }
   };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
+  await allOrStop(Array.from({ length: Math.min(limit, items.length) }, run));
   return out;
 }
 
@@ -1065,6 +1137,7 @@ async function writeVoiceTrack(jd: string, clips: Clip[], duration: number) {
   const enc = spawn(tool("ffmpeg"), ["-y", "-v", "error", "-f", "f32le", "-ar", String(SR), "-ac", "1", "-i", "-",
     "-c:a", "aac", "-aac_coder", "fast", "-b:a", "128k", path.join(jd, VOICE_TRACK)],
   { windowsHide: true, stdio: ["pipe", "ignore", "pipe"] });
+  killOnStop(enc);
   let err = "";
   enc.stderr.on("data", (c: Buffer) => (err = (err + c).slice(-2000)));
   const done = new Promise<number>((r) => enc.on("close", (code) => r(code ?? 1)));
@@ -1081,7 +1154,7 @@ export const VOICE_TRACK = "voice_track.m4a";
  */
 async function pipeError(e: unknown, procs: { p: ChildProcess; done: Promise<number>; err: () => string; what: string }[]): Promise<never> {
   // a moment for the one that failed to finish saying why; the others are then stopped
-  await Promise.race([Promise.all(procs.map((x) => x.done)), sleep(3000)]);
+  await Promise.race([Promise.all(procs.map((x) => x.done)), new Promise((r) => setTimeout(r, 3000))]);
   const own = procs.filter((x) => x.p.exitCode !== null && x.p.exitCode !== 0 && x.err().trim());
   for (const x of procs) if (x.p.exitCode === null) x.p.kill();
   await Promise.all(procs.map((x) => x.done));
@@ -1246,6 +1319,7 @@ async function mix(jd: string, src: string, segs: Segment[], clips: Clip[], dura
   const decArgs = ["-v", "error", ...inputs, "-filter_complex", graph, "-map", "[o]", "-t", duration.toFixed(3),
     "-f", "f32le", "-ar", String(SR), "-"];
   const dec = spawn(ffmpeg, decArgs, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  killOnStop(dec);
   let decErr = "";
   dec.stderr.on("data", (c: Buffer) => (decErr = (decErr + c).slice(-2000)));
   const decDone = new Promise<number>((r) => dec.on("close", (code) => r(code ?? 1)));
@@ -1254,6 +1328,7 @@ async function mix(jd: string, src: string, segs: Segment[], clips: Clip[], dura
     ...(m.loudnorm ? ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-ar", String(SR)] : []),
     // fast AAC coder: half the encoding time, same quality within 0.2 dB in our test
     "-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k", out], { windowsHide: true, stdio: ["pipe", "ignore", "pipe"] });
+  killOnStop(enc);
   let encErr = "";
   enc.stderr.on("data", (c: Buffer) => (encErr = (encErr + c).slice(-2000)));
   const encDone = new Promise<number>((r) => enc.on("close", (code) => r(code ?? 1)));
@@ -1529,15 +1604,25 @@ export async function findSilences(jd: string, meta: Meta, min = 0.8, db = -35, 
   return mergeRanges(out);
 }
 
-/** Makes the voices and the layers; returns a warning when some lines could not be voiced. */
-export async function dub(jd: string, opts: Opts, meta: Meta, report: Report): Promise<string | undefined> {
+/**
+ * Makes the Khmer voices while the translation is being checked, so they are (partly) there when "Generate Khmer voice"
+ * is pressed: Microsoft's service refuses many requests, and a film's voices take minutes of mostly waiting. Each line
+ * is kept with the text, voice, speed and pitch it was made from (ttsAll): dub() makes a line changed since again.
+ */
+export async function voicesAhead(jd: string, opts: Opts, meta: Meta) {
+  // a copy of the settings: they can be changed in the editor meanwhile, and a line must match what it is kept with
+  await ttsAll(loadSegments(jd), structuredClone(opts), meta.duration, path.join(jd, "tts"), () => {});
+}
+
+/** Makes the voices (`only`: of these lines) and the layers; returns a warning when some lines could not be voiced. */
+export async function dub(jd: string, opts: Opts, meta: Meta, report: Report, only?: number[]): Promise<string | undefined> {
   const segs = loadSegments(jd);
   if (segs.some((s) => !s.voice) && fs.existsSync(path.join(jd, "audio16k.wav"))) { // jobs from before analysis
     await analyzeSpeakers(jd, segs, report);
     saveSegments(jd, segs);
   }
   const ttsDir = path.join(jd, "tts");
-  const { failed, reason } = await ttsAll(segs, opts, meta.duration, ttsDir, report);
+  const { failed, reason } = await ttsAll(segs, opts, meta.duration, ttsDir, report, only);
   // the voices apart from the music are made in the background (the editor asks for them), not here
   await layers(jd, segs, opts, meta, report, false);
   if (failed.length) {

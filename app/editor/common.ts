@@ -51,7 +51,9 @@ export type Job = {
   taskError?: string;
   action?: "prepare" | "voices" | "export"; // what it did last
   voiceWarning?: string; // lines without a Khmer voice
+  issues?: Issue[]; // lines with a problem, each with its reason (only with the single project)
 };
+export type Issue = { line: number; kind: "voice" | "text" | "heard"; why: string };
 
 export const clock = (t: number, tenths = false) => {
   t = Math.max(0, t);

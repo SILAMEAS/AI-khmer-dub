@@ -46,7 +46,7 @@ MDX_URL = "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr
 
 def cmd_separate(req):
     """
-    MDX-Net Kim Vocal 2 on OpenVINO (the Intel graphics and the CPU together when there are both) when installed:
+    MDX-Net Kim Vocal 2 on OpenVINO (on the Intel graphics when there are any) when installed:
     1.6x faster than Demucs here and cleaner (+1.4 to +3.4 dB on speech over instrumental music in our tests).
     Otherwise Demucs on the CPU.
     """
@@ -80,15 +80,37 @@ def open_mix(req, sr):
     return read, close, sf.SoundFile(req["vocals"], "w", sr, 1, "PCM_16"), sf.SoundFile(req["background"], "w", sr, 2, "PCM_16")
 
 
+# Windows keeps the OpenCL.dll of whichever graphics driver put one there first; one from before 2021 lacks what
+# OpenVINO calls, and it then sees no Intel graphics at all. Setup puts Khronos' current one here; a DLL already
+# loaded is the one OpenVINO gets. Nothing in Windows is changed.
+OPENCL = os.path.join(ROOT, "py", "opencl", "OpenCL.dll")
+
+
 def separate_mdx(req):
+    """On the Intel graphics when there are any (faster, and the CPU stays free for the rest), otherwise on the CPU."""
+    if os.path.exists(OPENCL):
+        try:
+            import ctypes
+            ctypes.CDLL(OPENCL)
+        except OSError as e:
+            log(f"OpenCL not loaded: {e}")
+    import openvino as ov
+
+    core = ov.Core()
+    core.set_property({"CACHE_DIR": os.path.join(ROOT, "models", "mdx", "cache")})  # compiled once (~1 min), then loads fast
+    if "GPU" in core.available_devices:
+        try:
+            return run_mdx(req, core, "GPU")
+        except Exception as e:  # e.g. a graphics driver that fails or runs out of memory
+            log(f"The graphics failed, using the CPU: {e}")
+    return run_mdx(req, core, "CPU")
+
+
+def run_mdx(req, core, device):
     import openvino as ov
 
     sr, n_fft, hop, dim_f, dim_t, compensate = 44100, 7680, 1024, 3072, 256, 1.012
-    core = ov.Core()
-    core.set_property({"CACHE_DIR": os.path.join(ROOT, "models", "mdx", "cache")})  # 7 s to load becomes 0.4 s
-    device = "AUTO:GPU,CPU" if "GPU" in core.available_devices else "CPU"
-    model = core.compile_model(MDX_MODEL, device,
-                               {"PERFORMANCE_HINT": "CUMULATIVE_THROUGHPUT" if "," in device else "THROUGHPUT"})
+    model = core.compile_model(MDX_MODEL, device, {"PERFORMANCE_HINT": "THROUGHPUT"})
     log(f"MDX separation on {device}")
 
     # each 5.9 s window is heard whole, but only its middle (all but n_fft/2 at each edge) is kept
@@ -97,7 +119,7 @@ def separate_mdx(req):
     gen = chunk - 2 * trim
     bins = n_fft // 2 + 1
     window = torch.hann_window(n_fft, periodic=True)
-    per_block = 16  # windows sent at once (~90 s): the graphics and the CPU each work on some
+    per_block = 16  # windows sent at once (~90 s)
     total = max(1, int(float(req["duration"]) * sr))
 
     read, close, voc_out, bg_out = open_mix(req, sr)

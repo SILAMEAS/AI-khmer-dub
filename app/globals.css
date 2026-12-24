@@ -157,6 +157,24 @@ body:has(.studio) { overflow: hidden; background: #0d0d10; }
 .studio .btn.wide { width: 100%; padding: 11px; }
 .studio .btn.ghost { background: var(--raised); color: var(--ink); border: 1px solid var(--line); }
 .studio .btn.ghost:hover:not(:disabled) { border-color: var(--accent); }
+.studio .btn.danger { color: var(--err); }
+.studio .btn.danger:hover:not(:disabled) { border-color: var(--err); }
+.studio .btn.retry { background: #f5b942; color: #1b1300; }
+.advice { color: #f5b942; font-size: 13px; }
+.toast { position: fixed; top: 62px; right: 16px; z-index: 50; display: flex; gap: 12px; align-items: start; max-width: 460px; padding: 12px 14px; border: 1px solid var(--err); border-radius: 10px; background: var(--panel); color: var(--ink); font-size: 13px; white-space: pre-wrap; box-shadow: 0 8px 30px #0008; }
+.toast small { display: block; margin-top: 4px; color: #f5b942; }
+.toast button { border: 0; background: none; color: var(--muted); cursor: pointer; font: inherit; }
+.problems { flex: none; border: 1px solid #f5b94266; border-radius: 10px; background: #f5b94212; padding: 6px; }
+.problems-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.problems-title { white-space: nowrap; border: 0; background: none; color: #f5b942; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; padding: 4px; }
+.problems-list { max-height: min(220px, 17vh); overflow-y: auto; display: grid; gap: 2px; margin-top: 4px; }
+.problem { display: flex; align-items: center; gap: 6px; padding: 4px; border-radius: 7px; }
+.problem:hover, .problem.on { background: var(--raised); }
+.problem-go { flex: 1; min-width: 0; border: 0; background: none; color: var(--ink); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
+.problem-go small { display: block; color: var(--muted); }
+.cap.bad .cap-t { color: #f5b942; }
+.cap.bad textarea { border-color: #f5b942; }
+.stage-actions { display: flex; gap: 8px; justify-content: center; }
 .studio input[type=range] { accent-color: var(--accent); min-width: 0; }
 .studio input[type=color] { width: 36px; height: 26px; padding: 0; border: 1px solid var(--line); border-radius: 6px; background: none; }
 .studio h4 { margin: 14px 0 2px; font-size: 13px; }
@@ -182,7 +200,8 @@ body:has(.studio) { overflow: hidden; background: #0d0d10; }
 .panel.right { grid-area: right; border-left: 1px solid var(--line); }
 .panel-title { position: sticky; top: 0; z-index: 2; padding: 12px 14px 8px; font-weight: 700; background: var(--panel); border-bottom: 1px solid var(--line); }
 .pane { display: grid; gap: 8px; padding: 12px 14px 18px; align-content: start; border: 0; margin: 0; min-width: 0; }
-.pane.fill { height: calc(100% - 42px); grid-template-rows: auto minmax(0, 1fr); }
+.pane.fill { height: calc(100% - 42px); display: flex; flex-direction: column; }
+.pane.fill > .cap-list { flex: 1; }
 .pane-group { display: grid; gap: 8px; border: 0; padding: 0; margin: 0; min-width: 0; }
 .pane-group:disabled { opacity: .45; }
 .pane-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
@@ -220,6 +239,8 @@ body:has(.studio) { overflow: hidden; background: #0d0d10; }
 .studio .voice { padding: 9px 10px; border-width: 1.5px; background: var(--raised); }
 .studio .voice .av { width: 32px; height: 32px; font-size: 16px; }
 .studio .steps span { background: var(--raised); }
+.studio .steps span.cur { background: var(--accent); }
+.studio .steps span.bad { background: var(--err); color: #fff; }
 
 .findbar { display: grid; gap: 6px; }
 .cap-list { overflow-y: auto; display: grid; gap: 4px; align-content: start; min-height: 0; }
@@ -327,6 +348,7 @@ body:has(.studio) { overflow: hidden; background: #0d0d10; }
 .tl-clip.video { background: linear-gradient(90deg, #1e3a5f, #24496f); cursor: text; }
 .tl-clip.sub { background: #6d28d9cc; border: 1px solid #a78bfa66; padding: 0 5px; color: #fff; }
 .tl-clip.sub.empty { background: #3f3f46; }
+.tl-clip.sub.bad { background: #b45309; border-color: #f5b942; }
 .tl-clip.sub.on { outline: 2px solid var(--accent); z-index: 1; }
 .tl-clip.sub span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tl-clip.part { background: #0e7490cc; border: 1px solid #22d3ee55; color: #e0f2fe; padding: 0 6px; }

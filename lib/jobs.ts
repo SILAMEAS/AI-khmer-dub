@@ -1,6 +1,8 @@
 import { fs, path } from "./rt";
-import { dub, editOnly, knownVoice, prepare, remix, render, separateVoices, type Meta, type Opts } from "./pipeline";
+import { dub, editOnly, knownVoice, prepare, remix, render, separateVoices, voicesAhead, type Meta, type Opts } from "./pipeline";
+import { checkStop, stoppable, stopSignal } from "./stop";
 import { JOBS_DIR } from "./tools";
+import { setMaxListeners } from "node:events";
 
 export type Job = {
   id: string;
@@ -27,7 +29,9 @@ export type Job = {
 // bg: separating voices from music in the background has its own lane - in the main queue a 2-hour film's
 // separation (~20 min) kept "Generate Khmer voice" waiting with nothing to show, though the voice comes from
 // Microsoft's servers and hardly needs this PC.
-type Store = { jobs: Map<string, Job>; queue: Promise<void>; bg?: Promise<void> };
+// work: what each job has queued or running, so it can be stopped.
+type Work = { ctl: AbortController; started: boolean; done: Promise<void>; end: () => void; kind: "main" | "separate" | "ahead" };
+type Store = { jobs: Map<string, Job>; queue: Promise<void>; bg?: Promise<void>; ahead?: Promise<void>; work?: Map<string, Set<Work>> };
 const g = globalThis as unknown as { __khmerDub?: Store };
 
 function init(): Store {
@@ -81,8 +85,15 @@ const reporter = (job: Job) => {
 };
 
 function fail(job: Job, e: unknown) {
+  if (stopSignal()?.aborted) { markStopped(job); return; } // stopped on purpose: not an error to report
   console.error(e);
   Object.assign(job, { status: "error", error: e instanceof Error ? e.message : String(e), message: "Failed" });
+  save(job);
+}
+
+/** Stopped by the user: shown like a failed step, so it can be tried again (finished work is kept) or deleted. */
+function markStopped(job: Job) {
+  Object.assign(job, { status: "error", message: "Stopped", error: "You stopped this project. Finished work is kept." });
   save(job);
 }
 
@@ -99,12 +110,12 @@ async function autoExport(job: Job, report: ReturnType<typeof reporter>) {
   save(job);
 }
 
-async function runDub(job: Job) {
+async function runDub(job: Job, only?: number[]) {
   try {
     Object.assign(job, { status: "running", error: undefined, action: "voices" });
     save(job);
     const report = reporter(job);
-    const warning = await dub(jobDir(job.id), job.opts, job.meta!, report);
+    const warning = await dub(jobDir(job.id), job.opts, job.meta!, report, only);
     job.voiceWarning = warning;
     report("done", 1, "Done"); // closes the last stage's timing
     job.version = (job.version ?? 0) + 1;
@@ -120,6 +131,7 @@ async function runPrepare(job: Job) {
     save(job);
     const report = reporter(job);
     job.meta = await prepare(jobDir(job.id), job.opts, report);
+    checkStop();
     report("review", 1, "");
     if (editOnly(job.opts)) { // nothing to voice: straight to the editor
       job.version = (job.version ?? 0) + 1;
@@ -132,6 +144,7 @@ async function runPrepare(job: Job) {
       Object.assign(job, { status: "review", stage: "review", progress: 1,
         message: "Check the Khmer translation, then generate the voice" });
       save(job);
+      startAhead(job);
       return;
     }
   } catch (e) { fail(job, e); return; }
@@ -147,14 +160,67 @@ function waiting(job: Job) {
   return `Waiting for "${name}" (${now.message.slice(0, 40)})${ahead.length > 1 ? ` and ${ahead.length - 1} more` : ""}`;
 }
 
+/** Work that does not end this long after it was stopped is left behind, so the projects waiting go on. */
+const STOP_GRACE = 15_000;
+const workOf = (id: string) => {
+  const all = (store.work ??= new Map());
+  let set = all.get(id);
+  if (!set) all.set(id, (set = new Set()));
+  return set;
+};
+
+/** `fn` as a piece of work of this job that stopJob() can end, also while it still waits for its turn. */
+function stoppableWork(job: Job, fn: () => Promise<void>, kind: Work["kind"] = "main"): () => Promise<void> {
+  const ctl = new AbortController();
+  setMaxListeners(0, ctl.signal); // a job runs many programs at once, each listening
+  let ended!: () => void;
+  const done = new Promise<void>((r) => (ended = r));
+  const mine = workOf(job.id);
+  const work: Work = { ctl, started: false, done, kind, end: () => { mine.delete(work); ended(); } };
+  mine.add(work);
+  return async () => {
+    if (ctl.signal.aborted) return;
+    work.started = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const gaveUp = new Promise<void>((r) => ctl.signal.addEventListener("abort", () => {
+      timer = setTimeout(() => { if (kind === "main") markStopped(job); r(); }, STOP_GRACE);
+    }, { once: true }));
+    try { await Promise.race([stoppable(ctl.signal, fn), gaveUp]); } catch (e) { console.error(e); } finally {
+      clearTimeout(timer);
+      work.end();
+    }
+  };
+}
+
+/**
+ * Stops what a job is doing, or takes it out of the queue, and resolves once its programs have ended (after
+ * STOP_GRACE at the latest). `everything`: also what it does in the background (before it is deleted).
+ */
+export const stopJob = (job: Job, everything = false) => stopWork(job, (w) => everything || w.kind === "main");
+
+async function stopWork(job: Job, which: (w: Work) => boolean) {
+  const stopping = [...workOf(job.id)].filter(which);
+  for (const w of stopping) {
+    if (w.kind === "main") job.message = "Stopping…";
+    w.ctl.abort("stopped by the user");
+    if (w.started) continue;
+    w.end(); // still waiting for its turn: nothing to wait for
+    if (w.kind === "separate") job.task = undefined; else if (w.kind === "main") markStopped(job);
+  }
+  await Promise.all(stopping.map((w) => w.done));
+}
+
 // One heavy job at a time: whisper and ffmpeg already use every CPU core.
-const enqueue = (fn: () => Promise<void>) => { store.queue = store.queue.then(fn, fn); };
+const enqueue = (job: Job, fn: () => Promise<void>) => {
+  const work = stoppableWork(job, fn);
+  store.queue = store.queue.then(work, work);
+};
 
 export function startJob(job: Job) {
   job.action = "prepare";
   jobs.set(job.id, job);
   save(job);
-  enqueue(() => runPrepare(job));
+  enqueue(job, () => runPrepare(job));
 }
 
 /** The first step failed (e.g. the PC ran out of memory): run it again; a downloaded video is used again. */
@@ -170,7 +236,7 @@ export function retryPrepare(job: Job) {
 export function startRender(job: Job, sound = false) {
   Object.assign(job, { action: "export", status: "queued", stage: "queued", progress: 0, message: waiting(job), error: undefined });
   save(job);
-  enqueue(async () => {
+  enqueue(job, async () => {
     try {
       Object.assign(job, { status: "running" });
       save(job);
@@ -190,21 +256,33 @@ export function startSeparate(job: Job) {
   Object.assign(job, { task: { name: "separate", progress: 0, message: "Waiting to separate voices from music" }, taskError: undefined });
   save(job);
   const lane = (fn: () => Promise<void>) => { store.bg = (store.bg ?? Promise.resolve()).then(fn, fn); };
-  lane(async () => {
+  lane(stoppableWork(job, async () => {
     try {
       await separateVoices(jobDir(job.id), job.meta!, (_stage, progress, message) => (job.task = { name: "separate", progress, message }));
     } catch (e) {
       console.error(e);
-      job.taskError = e instanceof Error ? e.message : String(e);
+      if (!stopSignal()?.aborted) job.taskError = e instanceof Error ? e.message : String(e);
     } finally {
       job.task = undefined;
       save(job);
     }
-  });
+  }, "separate"));
 }
 
-export function startDub(job: Job) {
+/** The voices while the translation is checked (voicesAhead), in a lane of its own: it is waiting, not computing. */
+function startAhead(job: Job) {
+  const work = stoppableWork(job, async () => {
+    // left out when it fails: the voices are then made when asked for, and the reason is shown there
+    try { await voicesAhead(jobDir(job.id), job.opts, job.meta!); } catch (e) { if (!stopSignal()?.aborted) console.error(e); }
+  }, "ahead");
+  store.ahead = (store.ahead ?? Promise.resolve()).then(work, work);
+}
+
+/** `only`: the voices of just these lines (one that failed, retried on its own). */
+export function startDub(job: Job, only?: number[]) {
+  // the voices made ahead end here (two at once would write the same files); the lines finished so far are kept
+  const ahead = stopWork(job, (w) => w.kind === "ahead");
   Object.assign(job, { action: "voices", status: "queued", stage: "queued", progress: 0, message: waiting(job), error: undefined });
   save(job);
-  enqueue(() => runDub(job));
+  enqueue(job, async () => { await ahead; await runDub(job, only); });
 }

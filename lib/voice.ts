@@ -3,6 +3,8 @@
  * Used to pick a boy or girl Khmer voice per line and to shape it like the original speaker.
  */
 
+import { checkStop } from "./stop";
+
 export type Gender = "male" | "female";
 export type VoiceInfo = { f0: number; db: number; gender?: Gender };
 
@@ -134,6 +136,7 @@ export async function analyzeLines(wav: string, lines: { start: number; end: num
       if (Date.now() - pause > 30) {
         onProgress?.(infos.length / lines.length);
         await new Promise((go) => setImmediate(go));
+        checkStop();
         pause = Date.now();
       }
     }
