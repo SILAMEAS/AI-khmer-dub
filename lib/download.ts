@@ -114,10 +114,15 @@ function loginBrowsers(net: NetworkSettings): string[] {
 // ---------------------------------------------------------------- 5. errors in plain words
 
 /** A short, clear reason with what to do, from yt-dlp's output. */
-export function explain(raw: string, url: string, net: NetworkSettings): string {
+export function explain(output: string, url: string, net: NetworkSettings): string {
   const host = (() => { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return "the site"; } })();
-  const last = raw.split(/\r?\n/).filter((l) => /^ERROR:/.test(l)).pop()?.replace(/^ERROR:\s*/, "") ?? raw.trim().split(/\r?\n/).pop() ?? "";
+  const last = output.split(/\r?\n/).filter((l) => /^ERROR:/.test(l)).pop()?.replace(/^ERROR:\s*/, "") ?? output.trim().split(/\r?\n/).pop() ?? "";
   const detail = `\n\nDetails: ${last.slice(0, 400)}`;
+  // the reason is looked for in the message only: words inside the link ("?page=0", "/private/", "404") are not one
+  const raw = output.replace(/https?:\/\/\S+/gi, "");
+  if (/Unsupported URL/i.test(raw)) {
+    return `${host} is not a site the downloader supports, or the link is not the page of one video. If you have the video and may use it, choose Import video and pick the file.` + detail;
+  }
   const slow = /timed out|Timeout|no data for minutes|Connection (reset|refused|aborted)|RemoteDisconnected|getaddrinfo|Name or service|Unable to download (webpage|API)|TransportError|ConnectionError|WinError 100(5|6)\d|Failed to resolve|SSL/i.test(raw);
   const network = `This network blocks or slows down video sites (on some office networks google.com works but `
     + `YouTube, TikTok and Facebook don't). Try another internet connection (phone hotspot, home Wi-Fi), `
@@ -136,8 +141,7 @@ export function explain(raw: string, url: string, net: NetworkSettings): string 
   if (/not available in your country|geo.?restrict|blocked it in your country/i.test(raw)) {
     return "This video is blocked in your country. A proxy / VPN in another country (under Network) can get it." + detail;
   }
-  if (/age|inappropriate|confirm your age/i.test(raw)) return "This video is age-restricted: sign in to YouTube in Firefox, Edge or Chrome on this PC, then try again." + detail;
-  if (/Unsupported URL/i.test(raw)) return "This link is not a video page the downloader knows. Open the video itself and copy its link." + detail;
+  if (/\bage\b|age-restricted|inappropriate/i.test(raw)) return "This video is age-restricted: sign in to YouTube in Firefox, Edge or Chrome on this PC, then try again." + detail;
   if (/live event|is live|premiere/i.test(raw)) return "This is a live stream or premiere that hasn't finished - try again once it's over." + detail;
   if (/Requested format is not available|nsig|signature|player/i.test(raw)) {
     return "The site changed and the downloader can't read it yet. It updates itself once a day - try again later, or use Upload file." + detail;
