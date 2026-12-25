@@ -31,7 +31,7 @@ h2 { font-size: 16px; margin: 0 0 14px; }
 .drop { border: 2px dashed var(--line); border-radius: 12px; padding: 30px; text-align: center; cursor: pointer; color: var(--muted); transition: .15s; }
 .drop.hover, .drop:hover { border-color: var(--accent); background: var(--accent-soft); }
 .drop b { color: var(--ink); word-break: break-all; }
-input[type=text], input[type=url], select, textarea { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: var(--ink); font: inherit; }
+input[type=text], input[type=password], input[type=url], select, textarea { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: var(--ink); font: inherit; }
 textarea { resize: vertical; min-height: 44px; }
 label.f { display: block; font-size: 13px; color: var(--muted); margin: 0 0 6px; font-weight: 500; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; margin-top: 18px; }
@@ -151,7 +151,7 @@ body:has(.studio) { overflow: hidden; background: #0d0d10; }
   grid-template-areas: "top top top top" "rail left center right" "bottom bottom bottom bottom";
   font-size: 13px;
 }
-.studio input[type=text], .studio input[type=url], .studio select, .studio textarea { background: var(--raised); border-color: var(--line); padding: 7px 9px; border-radius: 8px; font-size: 13px; }
+.studio input[type=text], .studio input[type=password], .studio input[type=url], .studio select, .studio textarea { background: var(--raised); border-color: var(--line); padding: 7px 9px; border-radius: 8px; font-size: 13px; }
 .studio .btn { padding: 8px 16px; border-radius: 8px; font-size: 13px; white-space: nowrap; }
 .studio .btn.sm { padding: 5px 10px; font-size: 12px; }
 .studio .btn.wide { width: 100%; padding: 11px; }
@@ -463,3 +463,14 @@ kbd { display: inline-block; min-width: 16px; padding: 0 4px; border: 1px solid 
 .glossary .row.nowrap { margin: 4px 0; }
 .glossary .row.nowrap input { min-width: 0; }
 .btn kbd { color: inherit; border-color: currentColor; opacity: .7; }
+
+/* characters, line times, space */
+.people { display: grid; gap: 6px; }
+.person { display: flex; gap: 4px; align-items: center; }
+.person input { flex: 1; min-width: 0; }
+.person .btn.sm { padding: 4px 7px; white-space: nowrap; }
+.person .btn.on { background: var(--raised); outline: 1px solid var(--accent, var(--ok)); }
+.line-time .time-field { flex: 1; min-width: 0; }
+.space span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.space b { white-space: nowrap; }
+.studio .net a:not(.btn) { color: var(--accent); }

@@ -151,6 +151,15 @@ def kind(text):
     return "zh" if han >= 2 and han * 3 >= latin else "en" if latin >= 4 and not han else None
 
 
+ENGLISH = re.compile(r"\b(?:the|you|your|and|is|are|was|what|that|this|for|my|not|with|have|do|don|it|he|she|we|they|of|in|on|will|can|be|i)\b", re.I)
+
+
+def english(texts):
+    """Whether Latin letters are English: Spanish, French or Vietnamese ones read as English gave a nonsense translation."""
+    words = re.findall(r"[^\W\d_]+", " ".join(texts))
+    return len(words) < 12 or len(ENGLISH.findall(" ".join(words))) >= 0.12 * len(words)
+
+
 # ---------------------------------------------------------------- where the subtitles are
 
 def sight(req, reader, times, white=None):
@@ -206,6 +215,9 @@ def find(req, reader):
     best = {}
     for lang in ("zh", "en"):
         mine = [x for x in lines if x[5] == lang]
+        if lang == "en" and not english({x[3] for x in mine}):
+            print("Subtitles in another language than English", flush=True)
+            continue
         for _, y0, y1, *_ in mine:
             mid, high = (y0 + y1) / 2, y1 - y0
             same = [x for x in mine if abs((x[1] + x[2]) / 2 - mid) < high * 0.35 and 0.6 < (x[2] - x[1]) / high < 1.6]

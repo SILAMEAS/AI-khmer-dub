@@ -9,8 +9,12 @@ export const fullEdit = (e: Partial<EditOpts> | undefined): EditOpts => ({
 });
 
 export type Voice = "male" | "female";
-export type VoiceChoice = Voice | "auto" | "like";
-export type Segment = { start: number; end: number; text: string; km: string; f0?: number; db?: number; voice?: Voice };
+export type VoiceChoice = Voice | "auto";
+export type Segment = { start: number; end: number; text: string; km: string; f0?: number; db?: number; voice?: Voice;
+  who?: string; // the character who says it
+  /** Which line it is, whatever its number: only in the editor (lines can be split and joined). */
+  id?: string;
+};
 
 /** pitch: semitones; bass / treble: dB; echo: none, a small room or a big hall. */
 export type Tone = { pitch: number; bass: number; treble: number; echo: "none" | "room" | "hall" };
@@ -24,17 +28,16 @@ export type Mix = {
   music: number; duck: number; voice: number; loudnorm: boolean; bgm: number;
   split: boolean; voices: number; khmerTone: Tone; origTone: Tone; parts: Part[];
   denoise: 0 | 1 | 2; // noise reduction on the original sound: off, light, strong (on export)
-  laughs: boolean; // with the voices similar to the actors: their real laughs and cries between the lines stay
 };
 export const FLAT: Tone = { pitch: 0, bass: 0, treble: 0, echo: "none" };
 /** By default the original voices are removed (separated from the music), the music and effects stay. */
 export const DEFAULT_MIX: Mix = {
-  music: 100, duck: -1, voice: 0, loudnorm: true, bgm: 0, split: true, voices: 0, khmerTone: FLAT, origTone: FLAT, parts: [], denoise: 0, laughs: true,
+  music: 100, duck: -1, voice: 0, loudnorm: true, bgm: 0, split: true, voices: 0, khmerTone: FLAT, origTone: FLAT, parts: [], denoise: 0,
 };
 /** The sound a new project starts with: the original voices removed, all of the music and effects. What was chosen for one
  *  video (keeping its voices, other levels for parts of it) is not carried over to the next. */
 export const newMix = (m: Partial<Mix> | undefined): Mix => ({
-  ...DEFAULT_MIX, voice: m?.voice ?? 0, loudnorm: m?.loudnorm !== false, bgm: m?.bgm ?? 0, laughs: m?.laughs !== false,
+  ...DEFAULT_MIX, voice: m?.voice ?? 0, loudnorm: m?.loudnorm !== false, bgm: m?.bgm ?? 0,
   khmerTone: { ...FLAT, ...m?.khmerTone },
 });
 /** A project only edited: its own sound at full level, nothing separated. */
@@ -52,7 +55,7 @@ export type Job = {
     sub?: object; logo?: object; out?: object; fx?: object; mix?: Partial<Mix>; trim?: { from: number; to: number };
     mode?: "dub" | "edit"; edit?: Partial<EditOpts>; review?: boolean; autoExport?: boolean;
   };
-  meta?: { title: string; duration: number; language: string; segments: number; captions?: string };
+  meta?: { title: string; duration: number; language: string; segments: number; captions?: string; translator?: string };
   tracks?: { voice: boolean; vocals: boolean; output: boolean; shapes?: string[]; thumbnail?: boolean };
   task?: { name: "separate"; progress: number; message: string }; // runs in the background, the editor stays usable
   taskError?: string;
@@ -137,3 +140,45 @@ export function lineAt(segs: Segment[] | null, t: number): number {
   }
   return -1;
 }
+
+// ---------------------------------------------------------------- lines: split, join, time
+
+let made = 0;
+export const newId = () => `l${++made}`;
+const chineseEnd = (t: string) => /[\u3000-\u9fff\uff00-\uffef]$/.test(t);
+/** Text cut in two near `part` (0..1): at a pause or between words, never inside a Khmer syllable. */
+function cutText(text: string, part: number): [string, string] {
+  const t = text.trim();
+  if (!t) return ["", ""];
+  const at = [...new Intl.Segmenter("km", { granularity: "word" }).segment(t)].map((w) => w.index).filter((i) => i > 0);
+  if (!at.length) return [t, ""];
+  const want = t.length * part;
+  // a break after punctuation or a space counts as closer than one between two words
+  const cost = (i: number) => Math.abs(i - want) - (/[,.?!។៕，。？！、;:…]\s*$/.test(t.slice(0, i)) ? t.length * 0.25 : /\s$/.test(t.slice(0, i)) ? t.length * 0.08 : 0);
+  // (the mark itself stays with what it ends)
+  const best = at.filter((i) => !/^[,.?!។៕，。？！、;:…\s]/.test(t.slice(i))).sort((a, b) => cost(a) - cost(b))[0];
+  return best ? [t.slice(0, best).trim(), t.slice(best).trim()] : [t, ""];
+}
+/** Line `i` in two at `t` (its middle when that is not inside it). */
+export function splitLine(segs: Segment[], i: number, t: number): Segment[] {
+  const s = segs[i], inside = t > s.start + 0.3 && t < s.end - 0.3;
+  const at = Math.round((inside ? t : (s.start + s.end) / 2) * 100) / 100, part = (at - s.start) / (s.end - s.start);
+  const [a, b] = cutText(s.text, part), [x, y] = cutText(s.km, part);
+  return [...segs.slice(0, i), { ...s, end: at, text: a, km: x }, { ...s, id: newId(), start: at, text: b, km: y }, ...segs.slice(i + 1)];
+}
+/** Line `i` and the next as one. */
+export function joinLines(segs: Segment[], i: number): Segment[] {
+  const a = segs[i], b = segs[i + 1];
+  if (!b) return segs;
+  const text = `${a.text.trim()}${chineseEnd(a.text.trim()) ? "" : " "}${b.text.trim()}`.trim();
+  return [...segs.slice(0, i), { ...a, end: Math.max(a.end, b.end), text, km: `${a.km.trim()} ${b.km.trim()}`.trim() }, ...segs.slice(i + 2)];
+}
+/** New times for line `i`, kept between its neighbours (a line already overlapping one may stay so). */
+export function retimeLine(segs: Segment[], i: number, start: number, end: number): Segment[] {
+  const s = segs[i], lo = Math.min(segs[i - 1]?.end ?? 0, s.start), hi = Math.max(segs[i + 1]?.start ?? Infinity, s.end);
+  const r = (t: number) => Math.round(t * 100) / 100;
+  const from = r(Math.min(Math.max(start, lo), hi - 0.2)), to = r(Math.max(Math.min(end, hi), from + 0.2));
+  return segs.map((x, k) => (k === i ? { ...x, start: from, end: to } : x));
+}
+/** What needs a new voice (or a new place for it) when it differs. */
+export const sameLine = (a: Segment, b: Segment) => a.km === b.km && a.voice === b.voice && a.start === b.start && a.end === b.end && a.text === b.text;

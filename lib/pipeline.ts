@@ -21,26 +21,26 @@ import {
   type EditOpts, type Range,
 } from "./edit";
 import { timeWords } from "./words";
-import { findCaptions, type Captions } from "./captions";
+import { findCaptions, ownCaptions, type Captions } from "./captions";
+import { geminiKey, geminiStory, geminiTranslate, type Ask } from "./gemini";
 import { download, reusableInput } from "./download";
 import { ttsAgent } from "./net";
 import { allOrStop, checkStop, killOnStop, orStop, stopSignal } from "./stop";
 import {
-  BACKGROUND, VOCALS, likeAvailable, listen, listenAvailable, readAvailable, readPicture, separate, separationAvailable, soundLike, stemsReady, turns, wordsIn,
+  BACKGROUND, VOCALS, peopleAvailable, listen, people, listenAvailable, readAvailable, readPicture, separate, separationAvailable, stemsReady, turns,
 } from "./stems";
 
 export const VOICES = { male: "km-KH-PisethNeural", female: "km-KH-SreymomNeural" } as const;
 export type Voice = keyof typeof VOICES;
-/** auto: boy or girl per line, from the original speaker's voice; like: auto, changed to sound like the speaker (like.py). */
-export type VoiceChoice = Voice | "auto" | "like";
+/** auto: boy or girl per line, from the original speaker's voice. */
+export type VoiceChoice = Voice | "auto";
 export const defaultVoice = (): VoiceChoice => "auto";
 /** Why a requested voice can't be used, or null when it can. */
 export function voiceError(v: string): string | null {
-  if (v === "like") return likeAvailable() ? null : "The voices similar to the actors are not installed - close the app and run start.cmd again (setup installs them)";
-  return Object.hasOwn(VOICES, v) || v === "auto" ? null : "voice must be auto, like, male or female";
+  return Object.hasOwn(VOICES, v) || v === "auto" ? null : "voice must be auto, male or female";
 }
 /** A project saved with a voice removed since (voice cloning, the original actors'): its lines get boy or girl voices instead. */
-export const knownVoice = (v: unknown): VoiceChoice => (v === "male" || v === "female" || v === "like" ? v : "auto");
+export const knownVoice = (v: unknown): VoiceChoice => (v === "male" || v === "female" ? v : "auto");
 // Natural pitch of each Khmer voice (Hz) and how far it moves per Hz of SSML pitch offset,
 // measured from the voices themselves. Used to bring the dub close to the original speaker.
 const VOICE_PITCH: Record<Voice, { f0: number; perHz: number }> = {
@@ -67,6 +67,7 @@ export const PREVIEW_TEXT = "សួស្តី! នេះគឺជាសំឡ�
 /** f0/db: the original speaker's pitch (Hz, 0 = unclear) and loudness; voice: boy or girl for the line (editable). */
 export type Segment = {
   start: number; end: number; text: string; km: string; f0?: number; db?: number; voice?: Voice;
+  who?: string; // the character who says it, once found or named
 };
 export type Report = (stage: string, frac: number, msg: string) => void;
 export type Opts = {
@@ -94,11 +95,10 @@ export type Trim = { from: number; to: number };
  * voices: the original voices get their own level (%; 0 = removed) and origTone their own sound;
  * khmerTone: sound of the Khmer voice; parts: other levels for stretches of the video (original sound and
  * Khmer voice, in %); denoise: hiss and hum taken out of the original sound (0 off, 1 light, 2 strong);
- * laughs: with the voices similar to the actors, their real laughs, cries and breaths between the lines stay.
  */
 export type MixOpts = {
   music: number; duck: number; voice: number; loudnorm: boolean; bgm: number;
-  split: boolean; voices: number; khmerTone: Tone; origTone: Tone; parts: Part[]; denoise: 0 | 1 | 2; laughs: boolean;
+  split: boolean; voices: number; khmerTone: Tone; origTone: Tone; parts: Part[]; denoise: 0 | 1 | 2;
 };
 /** pitch: semitones; bass / treble: dB; echo: none, a room or a hall. */
 export type Tone = { pitch: number; bass: number; treble: number; echo: "none" | "room" | "hall" };
@@ -107,7 +107,7 @@ const FLAT: Tone = { pitch: 0, bass: 0, treble: 0, echo: "none" };
 // the original voices are removed by default (separated from the music when the voice tools are installed)
 export const DEFAULT_MIX: MixOpts = {
   music: 100, duck: -1, voice: 0, loudnorm: true, bgm: 0,
-  split: true, voices: 0, khmerTone: FLAT, origTone: FLAT, parts: [], denoise: 0, laughs: true,
+  split: true, voices: 0, khmerTone: FLAT, origTone: FLAT, parts: [], denoise: 0,
 };
 
 const num = (v: unknown, lo: number, hi: number, d: number) =>
@@ -127,7 +127,7 @@ export function parseMix(v: unknown): MixOpts {
   return { music: num(m.music, 0, 100, DEFAULT_MIX.music), duck: duck < 0 ? -1 : duck,
     voice: num(m.voice, -10, 10, DEFAULT_MIX.voice), loudnorm: m.loudnorm !== false, bgm: num(m.bgm, 0, 100, 0),
     split: m.split === undefined ? DEFAULT_MIX.split : m.split === true, voices: num(m.voices, 0, 150, 0), khmerTone: tone(m.khmerTone), origTone: tone(m.origTone),
-    parts, denoise: m.denoise === 1 || m.denoise === 2 ? m.denoise : 0, laughs: m.laughs !== false };
+    parts, denoise: m.denoise === 1 || m.denoise === 2 ? m.denoise : 0 };
 }
 /** Cut points from the browser; undefined when the whole video is used. */
 export function parseTrim(v: unknown): Trim | undefined {
@@ -138,6 +138,7 @@ export function parseTrim(v: unknown): Trim | undefined {
 }
 export type Meta = {
   input: string; title: string; duration: number; language: string; segments: number;
+  translator?: string; // who translated, when it was not Google alone
   captions?: string; // where the lines came from when the video's own subtitles were used instead of Whisper
 };
 
@@ -507,7 +508,7 @@ const OTHER_PERSON = 0.4; // two phrases less alike than this are said by two pe
 
 /** How alike the voices of each phrase and the next are; nothing when that can't be told (then all may be joined). */
 async function voicesAlike(jd: string, wav: string, lines: RawLine[], report: Report): Promise<(number | null)[]> {
-  if (lines.length < 2 || !likeAvailable()) return [];
+  if (lines.length < 2 || !peopleAvailable()) return [];
   try {
     const msg = "Finding where another person speaks";
     report("analyze", 0, msg);
@@ -530,12 +531,14 @@ function glue(lines: RawLine[], alike: (number | null)[] = [], shown = false): S
   // (Chinese subtitles in the picture have question marks but no full stops: never enough to go by)
   const chinese = shown && lines.filter((l) => /[一-鿿]/.test(l.text)).length > lines.length / 2;
   const marked = !chinese && lines.filter((l) => /[.?!。？！…]$/.test(l.text)).length > lines.length * 0.1;
-  const [gap, longest] = marked ? [0.6, 15] : [0.3, 6];
+  // phrases that end in commas (SenseVoice): joined to whole ones, but not to a quarter of a minute without a full stop
+  const phrases = !shown && lines.filter((l) => /[，、]$/.test(l.text)).length > lines.length * 0.2;
+  const [gap, longest] = phrases ? [0.5, 8] : marked ? [0.6, 15] : [0.3, 6];
   for (const [k, l] of lines.entries()) {
     const prev = segs[segs.length - 1];
     if (prev && (alike[k - 1] ?? 1) >= OTHER_PERSON && !/[.?!。？！…]$/.test(prev.text) && l.start - prev.end < gap
         && l.end - prev.start < longest) {
-      prev.text += (chinese ? "，" : /[一-鿿]$/.test(prev.text) ? ""
+      prev.text += (chinese ? "，" : /[一-鿿，、]$/.test(prev.text) ? ""
         // (English ones often have no full stops: a new sentence shows by its capital letter)
         : shown && !marked && /[a-z]$/i.test(prev.text) && /^[A-Z]/.test(l.text) ? ". " : " ") + l.text;
       prev.end = l.end;
@@ -596,8 +599,55 @@ async function googleTranslate(text: string, src: string, strict = false): Promi
   throw new Error(`Translation failed: ${lastErr instanceof Error ? lastErr.message : lastErr}`);
 }
 
-/** `saved` is called after each batch, so a retry only has the rest to translate. */
-async function translate(segs: Segment[], srcLang: string, report: Report, saved: () => void) {
+/**
+ * `saved` is called after each batch, so a retry only has the rest to translate. With a Gemini key its AI translates, which
+ * sees the whole story; what it can't do (free requests used up, no answer) is translated by Google Translate. Returns who did it.
+ */
+async function translate(segs: Segment[], srcLang: string, report: Report, saved: () => void, story?: Promise<string>): Promise<string | undefined> {
+  const open = segs.flatMap((s, i) => (s.km || !s.text.trim() ? [] : [i]));
+  if (!open.length) return undefined;
+  let byAi = 0;
+  if (geminiKey()) {
+    byAi = await withGemini(segs, open, srcLang, report, saved, story);
+    if (byAi === open.length) return "Gemini";
+  }
+  await googleAll(segs, srcLang, report, saved);
+  return byAi ? `Gemini (${byAi} lines) and Google Translate (${open.length - byAi})` : undefined;
+}
+
+/** The lines `open` by Gemini, as far as it gets; how many it did. */
+async function withGemini(segs: Segment[], open: number[], srcLang: string, report: Report, saved: () => void, story?: Promise<string>): Promise<number> {
+  const glossary = loadGlossary(), before = open.length;
+  const asks: Ask[] = segs.map((s) => ({ text: s.text.replace(/\n/g, " "), seconds: s.end - s.start, voice: s.voice, who: s.who }));
+  let done = 0;
+  try {
+    await geminiTranslate(asks, open, srcLang, glossary, (i, km) => {
+      km = applyGlossary(km.replace(/\s*\n\s*/g, " ").trim(), glossary);
+      if (!km || notKhmer(km)) return;
+      segs[i].km = km; done++;
+    }, () => { saved(); report("translate", done / before, `Translating to Khmer with Gemini ${done}/${before}`); }, story);
+  } catch (e) {
+    checkStop();
+    console.warn(`Gemini translated ${done} of ${before} lines, Google Translate does the rest: ${e instanceof Error ? e.message : e}`);
+  }
+  return done;
+}
+
+/** All lines translated once more by Gemini, for the editor to put in ("" for a line it could not do). */
+export async function translateAgain(jd: string, language: string): Promise<{ km: string[]; done: number }> {
+  if (!geminiKey()) throw new Error("Add your free Gemini key first");
+  const segs = loadSegments(jd).map((s) => ({ ...s, km: "" })), open = segs.flatMap((s, i) => (s.text.trim() ? [i] : []));
+  let why = "";
+  const glossary = loadGlossary();
+  await geminiTranslate(segs.map((s) => ({ text: s.text.replace(/\n/g, " "), seconds: s.end - s.start, voice: s.voice, who: s.who })), open, language, glossary,
+    (i, km) => { km = applyGlossary(km.replace(/\s*\n\s*/g, " ").trim(), glossary); if (km && !notKhmer(km)) segs[i].km = km; }, () => {})
+    .catch((e) => { why = e instanceof Error ? e.message : String(e); });
+  const done = segs.filter((s) => s.km).length;
+  if (!done) throw new Error(why || "Gemini gave no Khmer back");
+  return { km: segs.map((s) => s.km), done };
+}
+
+async function googleAll(segs: Segment[], srcLang: string, report: Report, saved: () => void) {
   const src = srcLang === "zh" ? "zh-CN" : srcLang === "en" ? "en" : "auto";
   // glossary: its words are put in Khmer before translating (the translator leaves Khmer as it is) and once more
   // after (Khmer words the translator gets wrong)
@@ -659,7 +709,7 @@ async function analyzeSpeakers(jd: string, segs: Segment[], report: Report) {
   });
 }
 
-export async function prepare(jd: string, opts: Opts, report: Report): Promise<Meta> {
+export async function prepare(jd: string, opts: Opts, report: Report, separateSoon?: SeparateSoon): Promise<Meta> {
   let src: string, title = opts.title || "video";
   // a link's picture still downloading while the sound is worked on (lib/download.ts)
   let pending: Awaited<ReturnType<typeof download>> | undefined;
@@ -676,7 +726,7 @@ export async function prepare(jd: string, opts: Opts, report: Report): Promise<M
   else src = path.join(jd, opts.inputName!);
 
   try {
-    return await prepareSound(jd, opts, report, src, title, pending);
+    return await prepareSound(jd, opts, report, src, title, pending, separateSoon);
   } catch (e) {
     // The picture of a link would go on downloading into the job folder while the job shows the error, and a retry
     // or delete would then trip over its files: it is stopped, and waited for until every program has exited.
@@ -690,7 +740,7 @@ export async function prepare(jd: string, opts: Opts, report: Report): Promise<M
  * The recognised speech (and what is translated of it), kept until the first step is finished: listening to a film
  * takes many minutes, and a translation that failed must not make a retry do it again.
  */
-type Heard = { language: string; captions?: string; segs: Segment[] };
+type Heard = { language: string; captions?: string; translator?: string; segs: Segment[] };
 const heardFile = (jd: string) => path.join(jd, "heard.json");
 function saveHeard(jd: string, h: Heard) { // whole or not at all
   fs.writeFileSync(heardFile(jd) + ".tmp", JSON.stringify(h), "utf8");
@@ -703,13 +753,15 @@ function loadHeard(jd: string): Heard | null {
   } catch { return null; }
 }
 
+type SeparateSoon = (of: Pick<Meta, "input" | "duration">) => void;
 async function prepareSound(jd: string, opts: Opts, report: Report, src: string, title: string,
-                            pending: Awaited<ReturnType<typeof download>> | undefined): Promise<Meta> {
+                            pending: Awaited<ReturnType<typeof download>> | undefined, separateSoon?: SeparateSoon): Promise<Meta> {
   // subtitles the video already has are used as they are: nothing to listen to (much faster than Whisper)
   const before = editOnly(opts) ? null : loadHeard(jd); // recognised before the last try failed
   if (!editOnly(opts) && !before) report("transcribe", 0, "Looking for subtitles in the video");
   const wanted = !editOnly(opts) && !before && opts.textFrom !== "listen";
-  let captions = !wanted ? null : await findCaptions(src, jd, opts.sourceLang, opts.trim)
+  let captions = editOnly(opts) || before ? null : await ownCaptions(jd, opts.trim); // a file you gave comes first
+  if (!captions) captions = !wanted ? null : await findCaptions(src, jd, opts.sourceLang, opts.trim)
     .catch((e) => { console.error(e); return null; });
 
   const whole = src;
@@ -740,6 +792,10 @@ async function prepareSound(jd: string, opts: Opts, report: Report, src: string,
   if (wanted && !captions) captions = await pictureSubtitles(jd, wav, whole, duration, opts, pending, report);
 
   let heard = before;
+  // Taking the original voices out of the music takes longest of all and needs mostly the graphics: it starts now, in the
+  // background, not only once the voices are made. (A cut part of a link's sound: its picture is cut anew, later.)
+  const wordsKnown = () => { if (sound && wantsStems(opts) && !(opts.trim && pending?.soundOnly)) separateSoon?.({ input: path.basename(src), duration }); };
+  if (heard) wordsKnown();
   if (heard) report("transcribe", 1, `Using the ${heard.segs.length} lines recognised before`);
   else {
   // (removing the original voices from the music doesn't hold this up: the editor does it in the background)
@@ -748,20 +804,26 @@ async function prepareSound(jd: string, opts: Opts, report: Report, src: string,
     ? { lines: captions.lines.map((c): RawLine => ({ ...c, words: [] })), language: captions.language }
     : await transcribe(wav, jd, opts.sourceLang, opts.quality, report);
   if (!lines.length) throw new Error("No speech was detected in this video");
-  const glued = glue(lines, captions && captions.from !== IN_PICTURE ? [] : await voicesAlike(jd, wav, lines, report), captions?.from === IN_PICTURE);
+  wordsKnown();
+  // (the story for the translation can be read while people are told apart here)
+  const story = language === "km" || !geminiKey() ? undefined : geminiStory(lines.map((l) => l.text), language);
+  // Khmer subtitles are the dub's own lines: as they are, nothing to translate
+  const glued = language === "km" ? lines.map((l): Segment => ({ start: l.start, end: l.end, text: l.text, km: l.text }))
+    : glue(lines, captions && captions.from !== IN_PICTURE ? [] : await voicesAlike(jd, wav, lines, report), captions?.from === IN_PICTURE);
   heard = { language, segs: glued, ...(captions && { captions: captions.from }) };
   // who speaks needs this PC, the translation only the internet: both at once. (Kept for a retry once who speaks is known.)
   let known = false;
   const who = analyzeSpeakers(jd, glued, () => {}).then(() => { known = true; saveHeard(jd, heard!); });
   who.catch(() => {}); // told below, once the translation has ended
-  try { await translate(glued, language, report, () => { if (known) saveHeard(jd, heard!); }); } finally { await who; }
+  try { heard.translator = await translate(glued, language, report, () => { if (known) saveHeard(jd, heard!); }, story); } finally { await who; }
   }
   const { segs } = heard, all = heard;
   const meta: Meta = {
     input: path.basename(src), title, duration, language: heard.language, segments: segs.length,
     ...(heard.captions && { captions: heard.captions }),
   };
-  if (before) await translate(segs, heard.language, report, () => saveHeard(jd, all));
+  if (before) heard.translator = (await translate(segs, heard.language, report, () => saveHeard(jd, all))) ?? heard.translator;
+  if (heard.translator) meta.translator = heard.translator;
   saveSegments(jd, segs);
   writeSrt(path.join(jd, "original.srt"), segs.map((s) => [s.start, s.end, s.text]));
   writeSubs(jd, segs.map((s) => [s.start, s.end, s.km, s.text]));
@@ -973,6 +1035,12 @@ function plainReason(reason: string): string {
 /** One line translated again, with the glossary, as translate() does it. */
 export async function translateLine(text: string, language: string): Promise<string> {
   const src = language === "zh" ? "zh-CN" : language === "en" ? "en" : "auto", glossary = loadGlossary();
+  if (geminiKey()) {
+    let better = "";
+    await geminiTranslate([{ text: text.replace(/\n/g, " ") }], [0], language, glossary, (_i, km) => { better = applyGlossary(km.trim(), glossary); }, () => {})
+      .catch((e) => console.warn(`Gemini could not translate a line, Google Translate does it: ${e instanceof Error ? e.message : e}`));
+    if (better && !notKhmer(better)) return better;
+  }
   const km = applyGlossary(await googleTranslate(applyGlossary(text.replace(/\n/g, " "), glossary), src, true), glossary);
   if (notKhmer(km)) throw new Error("Google Translate gave this line back without Khmer (often so for a name): type it in Khmer, or add it to the Glossary");
   return km;
@@ -1088,39 +1156,6 @@ async function ttsAll(segs: Segment[], opts: Opts, duration: number, dir: string
         : "Check the internet connection. To test it, run: npm run check"));
   }
   return { failed: failed.sort((a, b) => a - b), reason };
-}
-
-const LIKE_BY = "openvoice2-own-1"; // how it is done: another way makes every line again
-/** What the similar voice of a line is made from: its AI voice and the actor's line. null: no AI voice here. */
-function likeKey(jd: string, i: number, s: Segment): string | null {
-  const mp3 = path.join(jd, "tts", `${i}.mp3`);
-  try {
-    const key = fs.readFileSync(path.join(jd, "tts", `${i}.key`), "utf8"), { mtimeMs, size } = fs.statSync(mp3);
-    return JSON.stringify([LIKE_BY, key, mtimeMs, size, s.start, s.end]);
-  } catch { return null; }
-}
-/** The sound of a line: changed to be like the actor's when chosen and made for this very voice, else as it came. */
-function lineSound(jd: string, i: number, s: Segment, opts: Opts): string {
-  if (opts.voice === "like") {
-    const f = path.join(jd, "tts", "like", `${i}.wav`), key = likeKey(jd, i, s);
-    try { if (key && fs.existsSync(f) && fs.readFileSync(f + ".key", "utf8") === key) return f; } catch { /* not made */ }
-  }
-  return path.join(jd, "tts", `${i}.mp3`);
-}
-
-/** The AI voices changed to sound like the actors (scripts/like.py): about 0.15 s of work per second of speech. */
-async function likeAll(jd: string, segs: Segment[], opts: Opts, meta: Meta, report: Report) {
-  const dir = path.join(jd, "tts", "like");
-  await fsp.mkdir(dir, { recursive: true });
-  const keys = segs.map((s, i) => likeKey(jd, i, s));
-  const todo = segs.map((_, i) => i).filter((i) => keys[i] && lineSound(jd, i, segs[i], opts).endsWith(".mp3"));
-  if (!todo.length) return;
-  if (!stemsReady(jd, meta.duration)) await separateVoices(jd, meta, report);
-  const out = (i: number) => path.join(dir, `${i}.wav`), msg = "Making the voices similar to the actors";
-  report("tts", 0, msg);
-  for (const i of todo) await fsp.rm(out(i) + ".key", { force: true });
-  await soundLike(jd, segs.map((s) => [s.start, s.end, s.voice ?? ""]), todo.map((n) => ({ n, src: path.join(jd, "tts", `${n}.mp3`), out: out(n) })),
-    (f) => report("tts", f, msg), (n) => fs.writeFileSync(out(n) + ".key", keys[n]!));
 }
 
 export async function voicePreview(voice: Voice, rate: number, out: string) {
@@ -1286,76 +1321,6 @@ function duckKeypoints(intervals: [number, number][], low: number, high: number,
     g.push(high, low, low, high);
   }
   return { t, g };
-}
-
-/**
- * The actors' real laughs, cries and gasps between the lines, as clips for the voice track: everything clearly heard
- * in the separated voices while no line is said, as loud beside the Khmer as it was beside the original lines. Sounds
- * with words in them (a shout the recognition missed) are left out: they are not Khmer. Kept until a line moves.
- */
-async function realSounds(jd: string, segs: Segment[], clips: Clip[], meta: Meta, report: Report): Promise<Clip[]> {
-  const { duration } = meta, dir = path.join(jd, "tts", "real"), list = path.join(dir, "list.json");
-  let out: Clip[] = [];
-  const from = JSON.stringify([segs.map((s) => [s.start, s.end, s.db]), clips.map((c) => [c.pos, c.len])]);
-  try {
-    const before = JSON.parse(await fsp.readFile(list, "utf8")) as { from: string; clips: Clip[] };
-    if (before.from === from && before.clips.every((c) => fs.existsSync(c.file))) return before.clips;
-  } catch { /* not made yet */ }
-  const msg = "Keeping the actors' real laughs and cries";
-  report("mix", 0.3, msg);
-  await fsp.rm(dir, { recursive: true, force: true });
-  await fsp.mkdir(dir, { recursive: true });
-  const level = median(segs.map((s) => s.db).filter((d): d is number => d !== undefined && d > -60)) || -30;
-  const heard = 10 ** ((level - 14) / 20), gain = Math.min(6, 10 ** ((VOICE_DB - level) / 20));
-  const said = mergeRanges([...segs.map((s) => ({ from: s.start - 0.1, to: s.end + 0.15 })),
-    ...clips.map((c) => ({ from: c.pos / SR, to: (c.pos + c.len) / SR }))]);
-  const { fd, offset } = wavData(path.join(jd, VOCALS));
-  try {
-    const step = Math.round(SR * 0.02), hold = 15; // 20 ms; a pause up to 0.3 s stays part of one sound
-    let at = 0;
-    for (const gap of [...said, { from: duration, to: duration }]) {
-      const a = Math.max(0, Math.round(at * SR)), b = Math.round(Math.min(gap.from, duration) * SR);
-      at = Math.max(at, gap.to);
-      // a minute at a time: the time before the first line can be long
-      for (let p = a; b - p > SR * 0.25; p += SR * 60) {
-        checkStop();
-        const buf = Buffer.alloc(Math.min(b - p, SR * 60) * 2);
-        const got = fs.readSync(fd, buf, 0, buf.length, offset + p * 2) >> 1;
-        const x = new Int16Array(got);
-        new Uint8Array(x.buffer).set(buf.subarray(0, got * 2));
-        const loud: number[] = [];
-        for (let k = 0; (k + 1) * step <= got; k++) {
-          let e = 0;
-          for (let j = k * step; j < (k + 1) * step; j++) e += x[j] * x[j];
-          if (Math.sqrt(e / step) / 32768 > heard) loud.push(k);
-        }
-        for (let i = 0; i < loud.length;) {
-          let j = i;
-          while (j + 1 < loud.length && loud[j + 1] - loud[j] <= hold) j++;
-          const s = Math.max(0, (loud[i] - 4) * step), e = Math.min(got, (loud[j] + 5) * step);
-          if (j - i >= 9) { // at least 0.2 s of sound: not a click
-            const clip = new Int16Array(e - s), fade = Math.round(SR * 0.05);
-            for (let t = 0; t < clip.length; t++) {
-              const v = x[s + t] * gain * Math.min(1, t / fade, (clip.length - 1 - t) / fade);
-              clip[t] = Math.max(-31000, Math.min(31000, Math.round(v)));
-            }
-            const file = path.join(dir, `${out.length}.pcm`);
-            await fsp.writeFile(file, Buffer.from(clip.buffer));
-            out.push({ i: -1, pos: p + s, len: clip.length, file });
-          }
-          i = j + 1;
-        }
-      }
-    }
-  } finally { fs.closeSync(fd); }
-  if (out.length) {
-    const { words } = await wordsIn(jd, out.map((c) => c.file), SR, meta.language, (f) => report("mix", 0.3 + f * 0.6, msg));
-    const spoken = out.filter((_, i) => words[i]);
-    out = out.filter((_, i) => !words[i]);
-    for (const c of spoken) await fsp.rm(c.file, { force: true });
-  }
-  await fsp.writeFile(list, JSON.stringify({ from, clips: out }), "utf8");
-  return out;
 }
 
 /**
@@ -1862,6 +1827,76 @@ export async function voicesAhead(jd: string, opts: Opts, meta: Meta) {
   await ttsAll(loadSegments(jd), structuredClone(opts), meta.duration, path.join(jd, "tts"), () => {});
 }
 
+/** A line as the editor sends it: `was` is its number in the saved lines, none for a new one (made by splitting). */
+export type LineIn = Segment & { was?: number };
+const str = (v: unknown, max: number) => (typeof v === "string" ? v.slice(0, max) : "");
+/** The editor's lines, checked; a message when they can't be used. */
+export function parseLines(v: unknown, count: number, duration: number): LineIn[] | string {
+  if (!Array.isArray(v) || !v.length || v.length > 50_000) return "Bad request";
+  const seen = new Set<number>(), out: LineIn[] = [];
+  let at = -1;
+  for (const x of v as Partial<Record<keyof LineIn, unknown>>[]) {
+    const start = Number(x?.start), end = Number(x?.end);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start || start > duration + 1) return `Line ${out.length + 1} has times that can't be used`;
+    if (start < at) return `Line ${out.length + 1} starts before the line above it`;
+    at = start;
+    const was = Number.isInteger(x.was) && (x.was as number) >= 0 && (x.was as number) < count ? x.was as number : undefined;
+    if (was !== undefined && seen.has(was)) return "Bad request";
+    if (was !== undefined) seen.add(was);
+    const n = (q: unknown) => (typeof q === "number" && Number.isFinite(q) ? q : undefined);
+    out.push({ start, end, text: str(x.text, 4000), km: str(x.km, 4000).trim(), was,
+      ...(n(x.f0) !== undefined && { f0: n(x.f0) }), ...(n(x.db) !== undefined && { db: n(x.db) }),
+      ...((x.voice === "male" || x.voice === "female") && { voice: x.voice }), ...(str(x.who, 40).trim() && { who: str(x.who, 40).trim() }) });
+  }
+  return out;
+}
+
+/** Whether lines were split, joined or taken out (the voice files are kept by line number, so they have to move along). */
+export const renumbered = (lines: LineIn[], count: number) => lines.length !== count || lines.some((l, i) => l.was !== i);
+
+/** Saves the editor's lines. Each voice already made goes with its line; ttsAll makes only those that no longer fit. */
+export async function saveLines(jd: string, lines: LineIn[]) {
+  const old = loadSegments(jd);
+  if (renumbered(lines, old.length)) {
+    const dir = path.join(jd, "tts"), tmp = path.join(jd, "tts.moving");
+    // copied aside under the new numbers, then swapped in: a crash half-way must not leave voices at the wrong lines
+    await fsp.rm(tmp, { recursive: true, force: true });
+    if (fs.existsSync(dir)) {
+      await fsp.mkdir(tmp, { recursive: true });
+      const move = lines.flatMap((l, i) => (l.was === undefined ? [] : [
+        [path.join(dir, `${l.was}.mp3`), path.join(tmp, `${i}.mp3`)], [path.join(dir, `${l.was}.pcm`), path.join(tmp, `${i}.pcm`)], [path.join(dir, `${l.was}.key`), path.join(tmp, `${i}.key`)]]));
+      await mapLimit(move, 16, async ([a, b]) => {
+        if (!fs.existsSync(a)) return;
+        await fsp.link(a, b).catch(() => fsp.copyFile(a, b)); // (a link keeps its time, which what is made from a voice remembers)
+      });
+      try { // the finished clips stay finished (placeClips): the name in `src` follows
+        const made = JSON.parse(await fsp.readFile(path.join(dir, "clips.json"), "utf8")) as Record<number, Made>;
+        await fsp.writeFile(path.join(tmp, "clips.json"), JSON.stringify(Object.fromEntries(lines.flatMap((l, i) => {
+          const m = l.was === undefined ? undefined : made[l.was];
+          return m ? [[i, { ...m, src: m.src.replace(/^\d+/, String(i)) }]] : [];
+        }))), "utf8");
+      } catch { /* none, or unreadable: the clips are made again */ }
+      await fsp.rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 });
+      saveSegments(jd, lines.map(({ was: _, ...s }) => s));
+      await fsp.rename(tmp, dir);
+    }
+  }
+  const segs = lines.map(({ was: _, ...s }) => s);
+  saveSegments(jd, segs);
+  writeSrt(path.join(jd, "original.srt"), segs.map((s) => [s.start, s.end, s.text]));
+}
+
+/** Who says each line, by the sound of the voices: "Person 1" is the one who talks most ("" when it can't be told). */
+export async function findPeople(jd: string, meta: Meta): Promise<string[]> {
+  if (!peopleAvailable()) throw new Error("Telling people apart is not installed - close the app and run start.cmd (setup installs it)");
+  const segs = loadSegments(jd), voices = path.join(jd, VOCALS);
+  // (the voices without the music when they are there: clearer)
+  const wav = stemsReady(jd, meta.duration) ? voices : path.join(jd, "audio16k.wav");
+  if (!fs.existsSync(wav)) throw new Error("This project's sound is not there any more");
+  const { who } = await people(jd, wav, segs.map((s) => [s.start, s.end]));
+  return who.map((n) => (n === null ? "" : `Person ${n + 1}`));
+}
+
 /** Makes the voices (`only`: of these lines) and the layers; returns a warning when some lines could not be voiced. */
 export async function dub(jd: string, opts: Opts, meta: Meta, report: Report, only?: number[]): Promise<string | undefined> {
   const segs = loadSegments(jd);
@@ -1872,12 +1907,6 @@ export async function dub(jd: string, opts: Opts, meta: Meta, report: Report, on
   const ttsDir = path.join(jd, "tts");
   const wanted = segs.map((_, i) => i).filter((i) => !only || only.includes(i));
   const { failed, reason } = await ttsAll(segs, opts, meta.duration, ttsDir, report, only && wanted);
-  let plain = "";
-  if (opts.voice === "like") await likeAll(jd, segs, opts, meta, report).catch((e) => {
-    checkStop(); // (stopped by the user: not a failure)
-    console.error("Making the voices similar to the actors failed:", e);
-    plain = "The voices could not be made similar to the actors, so the normal AI voices are used. Try Update voices again";
-  });
   // the voices apart from the music are made in the background (the editor asks for them), not here
   await layers(jd, segs, opts, meta, report, false);
   if (failed.length) {
@@ -1885,7 +1914,7 @@ export async function dub(jd: string, opts: Opts, meta: Meta, report: Report, on
     return `No Khmer voice for ${failed.length > 6 ? `${failed.length} lines (${shown}, ...)` : `line${failed.length > 1 ? "s" : ""} ${shown}`}`
       + `: ${reason || "nothing to say in it"}`;
   }
-  return plain || undefined;
+  return undefined;
 }
 
 /**
@@ -1895,16 +1924,8 @@ export async function dub(jd: string, opts: Opts, meta: Meta, report: Report, on
 async function layers(jd: string, segs: Segment[], opts: Opts, meta: Meta, report: Report, stems = true): Promise<Clip[]> {
   const src = path.join(jd, meta.input);
   if (stems && wantsStems(opts)) await separateVoices(jd, meta, report); // done once per video, then kept
-  const clips = await placeClips(segs, path.join(jd, "tts"), segs.map((s, i) => lineSound(jd, i, s, opts)), meta.duration, opts.match !== false, report);
-  const m = parseMix(opts.mix);
-  // (with the original voices kept in the mix, their laughs are heard already)
-  const real = opts.voice === "like" && m.laughs && !m.voices && wantsStems(opts) && listenAvailable() && stemsReady(jd, meta.duration)
-    ? await realSounds(jd, segs, clips, meta, report).catch((e) => {
-      checkStop(); // (stopped by the user: not a failure)
-      console.warn("The real laughs and cries are left out:", e);
-      return [];
-    }) : [];
-  await writeVoiceTrack(jd, [...clips, ...real], meta.duration); // the clips stay for the next export (placeClips)
+  const clips = await placeClips(segs, path.join(jd, "tts"), segs.map((_, i) => path.join(jd, "tts", `${i}.mp3`)), meta.duration, opts.match !== false, report);
+  await writeVoiceTrack(jd, clips, meta.duration); // the clips stay for the next export (placeClips)
   writeSubs(jd, timedSubs(segs, clips, meta.duration));
   return clips;
 }
@@ -1916,7 +1937,7 @@ async function layers(jd: string, segs: Segment[], opts: Opts, meta: Meta, repor
 const wantsStems = (opts: Opts) => parseMix(opts.mix).split && opts.bgMode === "duck" && separationAvailable();
 
 /** Splits the original sound into voices and music & effects (vocals.wav, background.wav); kept once made. */
-export async function separateVoices(jd: string, meta: Meta, report: Report) {
+export async function separateVoices(jd: string, meta: Pick<Meta, "input" | "duration">, report: Report) {
   if (!separationAvailable()) throw new Error("Separating voices from music is not installed - close the app and run start.cmd again (setup installs it)");
   if (!(await hasAudio(path.join(jd, meta.input)))) throw new Error("This video has no sound track - there are no voices to separate");
   report("separate", 0, "Separating voices from music");

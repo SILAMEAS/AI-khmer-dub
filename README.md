@@ -132,10 +132,12 @@ It is a `.cmd` file on purpose: new Windows PCs block PowerShell scripts (`.ps1`
 | 6 | Voice separation packages | PyTorch (CPU) 2.14.1, Demucs 4.1.0, OpenVINO 2026.4.1 – **exact tested versions**; packages left from older versions of the app are uninstalled | `py/venv/` | ~1 GB |
 |   | **OpenCL** (Windows x64) | Khronos' current `OpenCL.dll`, used only by the voice separation: with the old one many PCs have in Windows, the Intel graphics are not found and the slower CPU does the work. Nothing in Windows is changed | `py/opencl/` | < 1 MB |
 |   | **Fast speech recognition** | the same Whisper `large-v3-turbo` in two halves: listening on Intel's OpenVINO, words on faster-whisper 1.2.1 – twice as fast as whisper.cpp, which takes over when this can't be installed or fails | `py/listen/`, `models/listen/` | ~2.4 GB |
-|   | **Voices similar to the actors** | OpenVoice V2's tone colour converter (MIT), made into two small OpenVINO models, and CAMPPlus voice prints that tell people apart | `models/like/` | ~0.1 GB (0.2 GB while it installs) |
+|   | **Chinese speech** | SenseVoice Small by FunAudioLLM, Alibaba Group ([FunASR Model License 1.1](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE)), run by sherpa-onnx (Apache-2.0) | `py/sense/`, `models/sense/` | ~0.3 GB |
+|   | **English, Spanish and 23 more European languages** | Parakeet TDT 0.6B v3 by NVIDIA ([CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/)), run by the same sherpa-onnx | `models/europe/` | ~0.7 GB |
+|   | **Who speaks** | CAMPPlus voice prints (Apache-2.0), which tell people apart | `models/like/` | 28 MB |
 |   | **Subtitle reader** | PP-OCRv6 small (Apache-2.0): finds and reads subtitles in the picture | `models/read/` | 31 MB |
 |   | Separation models | MDX-Net Kim Vocal 2 + Demucs (voices apart from the music) | `models/` | ~0.2 GB |
-| 7 | **Duplicates** | removes older versions of a model, second copies and anything the app does not use: other `ggml-*.bin` files, old voice-model versions, Node packages not in `package-lock.json`, a second version of a Python package, OpenVINO's compiled model after an OpenVINO upgrade, the portable Node.js once the PC's own is new enough | – | frees space |
+| 7 | **Duplicates** | removes older versions of a model, second copies and anything the app does not use: other `ggml-*.bin` files, old voice-model versions, Node packages not in `package-lock.json`, a second version of a Python package, OpenVINO's compiled model after an OpenVINO upgrade, the portable Node.js once the PC's own is new enough. Old models and programs are also looked for at **every** `start.cmd`, before anything is downloaded (`scripts/clean.mjs`); your projects are never touched | – | frees space |
 | 8 | Build | `npm run build` | `.next/` | small |
 
 Temporary files and download caches stay in the folder too (`tmp/`, `.cache/npm/`, `py/tmp/`); pip's download
@@ -212,12 +214,15 @@ merged until you press **Export**, so editing is instant.
 
 1. **📁 Media** – **Import video** (or drop it on the player, or paste a link), the original language, and
    *Check the translation first*. To dub only a part, drag the white **cut handles** in the timeline (or type the
-   times on the right). Press **▶ Start dubbing**. Your projects are listed here too (✕ deletes one with its files, also while it is
+   times on the right). Press **▶ Start dubbing**. **Your own subtitle file** (`.srt`, `.vtt`) replaces the listening, a Khmer one
+   the translation too. **🔔 Tell me when it is ready** shows a Windows message; **💾 Space used** frees what is made again when needed.
+   Your projects are listed here too (✕ deletes one with its files, also while it is
    working). **■ Stop** ends what a project is doing: finished work is kept, *Try again* goes on from there, and the
    next project in the queue starts.
 2. **🗣 Voice** – 🎭 *Auto* (the usual choice): a boy or girl voice for each line, following the pitch and loudness of the person who
-   speaks. Or ✨ *Similar to actor* (the voice also takes the sound of the actor), 👦 *Boy*, 👧 *Girl*; speaking speed,
-   *sound like the speaker*.
+   speaks. Or 👦 *Boy*, 👧 *Girl*; speaking speed,
+   *sound like the speaker*. **👥 Characters** finds who says each line by the sound of the voices: name them, and give each one voice for
+   the whole video. One person can be listed twice: give both the same name.
 3. **💬 Captions** – every line, editable, with **Find / Replace all**. Click a line (here or in the timeline) to
    jump to it; on the right you can play it, edit the Khmer, change who says it (or 👦 / 👧). Edited lines get a
    yellow dot. On the right: the **subtitle style** – presets, font (or *Upload*), size, colours, outline or box,
@@ -225,6 +230,10 @@ merged until you press **Export**, so editing is instant.
    **⚠ Problems** (Captions) lists every line that needs you, with the reason: no Khmer voice, text that is not
    Khmer (often a name: type it, or add it to the Glossary), or words repeated many times. Click one to go to it;
    **↻ Voice** or **↻ Translate** does only that line again. The same lines are orange in the list and the timeline.
+   On a line: change its **times**, **✂ Split** it at the playhead, **⛓ Join** it with the next, say **who** speaks. Voices already made
+   move along; only what changed is made again. **📄 Khmer from a file**: download the original lines, translate the `.srt` anywhere, bring it back.
+   **✨ Better translation**: paste a free [Gemini key](https://aistudio.google.com/apikey) (kept in `branding/gemini.json`, never in git); leave billing off
+   in that Google project and it costs nothing. The lines are sent to Google, which may use them to improve its products on the free plan.
 4. **T Text** – text shown the whole time (channel name, episode), its corner, size and colour.
 5. **🎨 Filters** – Vivid, Warm, Cool, Cinematic, Vintage, B & W; brightness, contrast, saturation, sharpen.
 6. **✨ Effects** – **remove the subtitles and logo already in the video**: *🔍 Find the subtitles and logo* puts a
@@ -255,7 +264,6 @@ Without an NVIDIA graphics card everything runs on the processor. On a 12-core P
 | Voice | Speed |
 |---|---|
 | 🎭 Auto / 👦 Boy / 👧 Girl | ~1 minute for a 5-minute video. A 99-minute film with Chinese subtitles in the picture: 8 minutes until the Khmer voices were ready (reading the subtitles 4½, translation ½, voices 3). Without subtitles the speech is recognised, which takes about twice as long as reading |
-| ✨ Similar to actor | like Auto, plus 0.15-0.25 s of work per second of speech: ~6 minutes more for a 99-minute film with 23 minutes of speech |
 | Editing (subtitles, logo, effects, sound) | instant – shown live in the player |
 | Update voices after editing lines | a few seconds: only the edited lines |
 | Export | measured ~35 s for a 1:47 video with burned-in subtitles (the picture is encoded again); faster when nothing on the picture changes |
@@ -274,12 +282,11 @@ Start with a short clip to try it.
 |---|---|
 | Download link | `bin/yt-dlp.exe` + `bin/deno.exe` (YouTube, Facebook, TikTok, Bilibili, Douyin … up to 1080p), with the site's own subtitles – see [Video links](#video-links) |
 | Subtitles already there | an English / Chinese subtitle track in the file, or the uploader's subtitles on the site, are used instead of Whisper (`lib/captions.ts`); else those in the picture (`scripts/read.py`): 60 moments are looked at for text that keeps its place and changes, then that strip is read five times a second |
-| Speech → text | `large-v3-turbo` on OpenVINO + faster-whisper (`scripts/listen.py`), or whisper.cpp when that is not installed (and for medium / small). Silero VAD finds where people speak (on the voices separated from the music when possible); the speech is glued together, recognised, and every word is put back at its real time – a new line at every pause; speech that came back empty is listened to again |
+| Speech → text | Chinese: SenseVoice Small (`scripts/listen.py`) - on a 99-minute film 177 s instead of Whisper's 388 s, and 410 wrong characters of 3245 instead of 473. Every other language, and parts that came back empty: `large-v3-turbo` on OpenVINO + faster-whisper (`scripts/listen.py`), or whisper.cpp when that is not installed (and for medium / small). Silero VAD finds where people speak (on the voices separated from the music when possible); the speech is glued together, recognised, and every word is put back at its real time – a new line at every pause; speech that came back empty is listened to again |
 | Who speaks (AI voices) | pitch of each line (YIN, `lib/voice.ts`) → boy or girl voice. A question and its answer become two lines: voice prints tell where another person starts (`scripts/like.py`) |
 | Voices apart from the music | MDX-Net Kim Vocal 2 (OpenVINO, on the Intel graphics; on the CPU when there are none), Demucs when that is missing – in the background, so the original voices can be removed (`scripts/separate.py`, `lib/stems.ts`) |
-| Translate → Khmer | Google Translate, sent in batches so lines keep their context |
+| Translate → Khmer | Google Translate, sent in batches so lines keep their context; or Google's Gemini with your own free key (`lib/gemini.ts`): it reads the whole story first, then the lines in batches of 80. What it can't do (free requests used up) Google Translate does |
 | Khmer voice | Microsoft Edge neural voices via `msedge-tts`, 24 lines in parallel, asked for again after 0.9 s without an answer; pitch moved toward the original speaker; long lines spoken faster by the voice itself |
-| Similar to actor | the Microsoft voice of each line, changed to the tone colour of the actor's own line (`scripts/like.py`) |
 | Sync | each line fitted into its original time slot (ffmpeg `rubberband`, or `atempo`, at most 1.6× faster), loudness follows the original, short fades against clicks |
 | Soundtrack | original voices removed (separated in the background, see above), lowered, or kept at a level you choose; music dips while people speak; your own music mixed in |
 | Output | ffmpeg: video copied as-is, or re-encoded when subtitles are burned in |
@@ -327,7 +334,7 @@ logins away from other programs), close Firefox, and try again.
 | `app/` | the editor (`page.tsx`; `editor/`: `Player.tsx` live preview, `Timeline.tsx`, `look.tsx` picture settings, `sound.tsx` sound settings and live sound, `common.ts`) and API routes (`api/*`) | yes |
 | `lib/` | `pipeline.ts` (all processing steps), `download.ts` (video links), `captions.ts` (subtitles already in the video), `jobs.ts` (queue), `voice.ts` (pitch), `stems.ts` (voice separation bridge), `branding.ts` (subtitle style, fonts, logo), `tools.ts` | yes |
 | `branding/` | your logo and uploaded fonts, used for every video | no |
-| `scripts/` | `setup.mjs` (installer), `separate.py` (voices apart from the music), `listen.py` (speech recognition), `read.py` (subtitles in the picture), `like.py` (voices similar to the actors, who speaks) | yes |
+| `scripts/` | `setup.mjs` (installer), `separate.py` (voices apart from the music), `listen.py` (speech recognition), `read.py` (subtitles in the picture), `like.py` (who speaks) | yes |
 | `bin/`, `models/`, `py/` | downloaded programs (ffmpeg, whisper.cpp, yt-dlp, a portable Node.js if needed), models, the portable Python (`py/python`) and its environment (`py/venv`) – made by `npm run setup` | no |
 | `tmp/`, `.cache/` | temporary files and npm's download cache (kept off drive C:) | no |
 | `jobs/<id>/` | one folder per video you dub (input, subtitles, voices, output) – delete old ones to free space | no |

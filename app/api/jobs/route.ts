@@ -4,6 +4,8 @@ import { jobDir, jobs, startJob, type Job } from "@/lib/jobs";
 import { parseFx, parseLogo, parseOut, parseSubStyle } from "@/lib/branding";
 import { extractUrl } from "@/lib/download";
 import { defaultVoice, parseMix, parseTrim, voiceError, type Opts } from "@/lib/pipeline";
+import { OWN_FILE } from "@/lib/captions";
+import { JOBS_DIR } from "@/lib/tools";
 import { forbidden } from "@/lib/guard";
 import { badRequest, GB, jsonBody, saveBody, uploadFailed } from "@/lib/limits";
 
@@ -62,6 +64,10 @@ export async function POST(req: Request) {
     ...(trim && { trim }),
   };
 
+  // a subtitle file given with the video (put aside by /api/subtitles)
+  const subs = /^[\da-f-]{36}$/.test(p.subs ?? "") ? path.join(JOBS_DIR, "_subs", `${p.subs}.srt`) : "";
+  if (subs && !fs.existsSync(subs)) return bad("The subtitle file is not there any more - choose it again");
+
   const id = randomUUID().slice(0, 10);
   const jd = jobDir(id);
   if (isJson) {
@@ -83,6 +89,7 @@ export async function POST(req: Request) {
     }
   }
 
+  if (subs) fs.copyFileSync(subs, path.join(jd, OWN_FILE));
   const job: Job = { id, status: "queued", stage: "queued", progress: 0, message: "Waiting in queue",
     opts, title: opts.title || opts.url, created: Date.now() };
   startJob(job);

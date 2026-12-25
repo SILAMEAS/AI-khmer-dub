@@ -1,7 +1,7 @@
 import { parseFx, parseLogo, parseOut, parseSubStyle } from "@/lib/branding";
 import { parseEdit } from "@/lib/edit";
 import { jobDir, jobs, startDub } from "@/lib/jobs";
-import { loadSegments, parseMix, saveSegments, voiceError, VOICES, type Opts, type Voice } from "@/lib/pipeline";
+import { loadSegments, parseLines, parseMix, voiceError, type Opts } from "@/lib/pipeline";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -9,7 +9,7 @@ export const dynamic = "force-dynamic";
 type Body = {
   voice?: string; match?: boolean; rate?: number; bgMode?: string; burn?: boolean; sub?: unknown; logo?: unknown;
   out?: unknown; mix?: unknown; fx?: unknown; edit?: unknown;
-  segments?: { i: number; km: string; voice?: string }[];
+  lines?: unknown; // the editor's lines (lib/pipeline.ts parseLines)
 };
 
 /** Generate (or regenerate) the Khmer voice, optionally with edited lines or another voice. */
@@ -23,6 +23,8 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   if (job.status === "queued" || job.status === "running") {
     return Response.json({ detail: "Job is still running" }, { status: 409 });
   }
+  const lines = b.lines === undefined ? undefined : parseLines(b.lines, loadSegments(jobDir(job.id)).length, job.meta.duration);
+  if (typeof lines === "string") return Response.json({ detail: lines }, { status: 400 });
   if (b.voice) {
     const err = voiceError(b.voice);
     if (err) return Response.json({ detail: err }, { status: 400 });
@@ -38,15 +40,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   if (b.fx) job.opts.fx = parseFx(b.fx);
   if (b.mix) job.opts.mix = parseMix(b.mix);
   if (b.edit) job.opts.edit = parseEdit(b.edit);
-  if (b.segments?.length) {
-    const segs = loadSegments(jobDir(job.id));
-    for (const e of b.segments) {
-      if (!segs[e.i]) continue;
-      segs[e.i].km = String(e.km).trim();
-      if (e.voice && Object.hasOwn(VOICES, e.voice)) segs[e.i].voice = e.voice as Voice;
-    }
-    saveSegments(jobDir(job.id), segs);
-  }
-  startDub(job);
+  try { await startDub(job, undefined, lines); }
+  catch (e) { return Response.json({ detail: `The lines could not be saved: ${e instanceof Error ? e.message : e}` }, { status: 500 }); }
   return Response.json(job);
 }

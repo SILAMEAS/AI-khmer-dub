@@ -19,6 +19,7 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { cleanUnused, MODELS, OLD_BEST, sizeText } from "./clean.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 const bin = path.join(root, "bin");
@@ -395,8 +396,6 @@ if (!fs.existsSync(path.join(bin, "aria2c.exe"))) {
 step("Speech recognition models");
 fs.mkdirSync(models, { recursive: true });
 const HF = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
-const MODELS = { best: "ggml-large-v3-turbo-q8_0.bin", balanced: "ggml-medium-q5_0.bin", fast: "ggml-small-q5_1.bin" };
-const OLD_BEST = "ggml-large-v3-turbo-q5_0.bin"; // replaced by the q8 version: faster and more accurate
 await download("https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin",
   path.join(models, "ggml-silero-v5.1.2.bin"), "VAD model (skips music and silence)");
 for (const m of args.includes("--all") ? Object.values(MODELS) : [MODELS.best]) {
@@ -660,6 +659,72 @@ if (wantSeparation) {
       else if (got) console.warn("  ! Fast speech recognition does not run on this PC: whisper.cpp is used, which is slower");
     }
   }
+  // Chinese speech: SenseVoice Small (FunAudioLLM, Alibaba Group; FunASR Model License 1.1), fewer mistakes than Whisper in a
+  // quarter of the time. Without it Whisper listens.
+  if (!sepBroken) {
+    const PKGS = ["sherpa-onnx==2.0.4", "sherpa-onnx-core==2.0.4"];
+    const from = "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main";
+    const FILES = [ // name, sha256
+      ["model.int8.onnx", "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51"],
+      ["tokens.txt", "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"],
+    ];
+    const dir = path.join(models, "sense"), pkgs = path.join(py, "sense"), ready = path.join(dir, ".ready");
+    const mark = JSON.stringify([PKGS, FILES.map((f) => f[1])]);
+    const works = () => tryRun(venvPy, [path.join(root, "scripts", "listen.py"), "sense", "-", "-"]) === "ok";
+    if (fs.existsSync(ready) && fs.readFileSync(ready, "utf8") === mark && works()) ok("Chinese speech recognition already installed");
+    else {
+      fs.rmSync(ready, { force: true });
+      try {
+        const sum = async (f) => { const h = createHash("sha256"); await pipeline(fs.createReadStream(f), h); return h.digest("hex"); };
+        fs.mkdirSync(dir, { recursive: true });
+        for (const [name, want] of FILES) {
+          const f = path.join(dir, name);
+          if (fs.existsSync(f) && await sum(f) !== want) fs.rmSync(f, { force: true });
+          await download(`${from}/${name}`, f, `Chinese speech: ${name}`);
+          if (await sum(f) !== want) { fs.rmSync(f, { force: true }); throw new Error(`${name} arrived damaged`); }
+        }
+        fs.rmSync(pkgs, { recursive: true, force: true });
+        pip("--no-deps", "--target", pkgs, ...PKGS);
+        if (works()) { fs.writeFileSync(ready, mark); ok("Chinese speech recognition"); }
+        else console.warn("  ! The Chinese speech recognition does not run on this PC: Whisper is used, which is slower");
+      } catch (e) {
+        incomplete = true; // tried again at the next start
+        console.warn(`  ! The Chinese speech recognition could not be installed (${e.message ?? e}): Whisper is used, which is slower`);
+      }
+    }
+  }
+  // English, Spanish and 23 more European languages: Parakeet TDT 0.6B v3 (NVIDIA, CC-BY-4.0), a quarter of Whisper's time.
+  // Whisper still listens to all others, and where this one hears no words.
+  if (!sepBroken) {
+    const from = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/1b9656b62082e659d631466eedad15e7fa75b2e0";
+    const FILES = [ // name, sha256
+      ["encoder.int8.onnx", "75746d7d8c3c386eb12e4a853f97bc821c577f2635aba078777ed3466c5dfd2f"],
+      ["decoder.int8.onnx", "0222a86147299d4dee90edf95b6d13827edb42ad8b7c9cf0b2582f030937c0b5"],
+      ["joiner.int8.onnx", "cbd02f3696e9944970111fb439d9c3fd365a80374565f13f2b9c7007d253fc98"],
+      ["tokens.txt", "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"],
+    ];
+    const dir = path.join(models, "europe"), ready = path.join(dir, ".ready"), mark = JSON.stringify(FILES.map((f) => f[1]));
+    const works = () => tryRun(venvPy, [path.join(root, "scripts", "listen.py"), "europe", "-", "-"]) === "ok"; // (runs on SenseVoice's packages)
+    if (fs.existsSync(ready) && fs.readFileSync(ready, "utf8") === mark && works()) ok("European speech recognition already installed");
+    else {
+      fs.rmSync(ready, { force: true });
+      try {
+        const sum = async (f) => { const h = createHash("sha256"); await pipeline(fs.createReadStream(f), h); return h.digest("hex"); };
+        fs.mkdirSync(dir, { recursive: true });
+        for (const [name, want] of FILES) {
+          const f = path.join(dir, name);
+          if (fs.existsSync(f) && await sum(f) !== want) fs.rmSync(f, { force: true });
+          await download(`${from}/${name}`, f, `European speech: ${name}`);
+          if (await sum(f) !== want) { fs.rmSync(f, { force: true }); throw new Error(`${name} arrived damaged`); }
+        }
+        if (works()) { fs.writeFileSync(ready, mark); ok("European speech recognition"); }
+        else console.warn("  ! The European speech recognition does not run on this PC: Whisper is used, which is slower");
+      } catch (e) {
+        incomplete = true; // tried again at the next start
+        console.warn(`  ! The European speech recognition could not be installed (${e.message ?? e}): Whisper is used, which is slower`);
+      }
+    }
+  }
   // Reads subtitles that are part of the picture (scripts/read.py): PaddleOCR's PP-OCRv6 (Apache-2.0), as packed by RapidOCR.
   if (!sepBroken) {
     const WHEEL = "https://files.pythonhosted.org/packages/95/6b/9867b4316ef83931a631470c9a79145a4f1206866085363b012b7bf58c75/rapidocr-3.10.1-py3-none-any.whl";
@@ -694,15 +759,13 @@ if (wantSeparation) {
       for (const p of [zip, out]) fs.rmSync(p, { recursive: true, force: true });
     }
   }
-  // Khmer voices that sound like the actors, quickly, and who speaks (scripts/like.py): OpenVoice V2's converter (MIT),
-  // made into two small models here, and CAMPPlus voice prints (Apache-2.0).
+  // Who speaks (scripts/like.py): CAMPPlus voice prints (Apache-2.0).
   const lk = path.join(models, "like"), lkReady = path.join(lk, ".ready");
   if (!sepBroken) {
     const PRINT = ["https://huggingface.co/FunAudioLLM/CosyVoice2-0.5B/resolve/eec1ae6c79877dbd9379285cf8789c9e0879293d/campplus.onnx", "a6ac6a63997761ae2997373e2ee1c47040854b4b759ea41ec48e4e42df0f4d73"];
-    const TONE = ["https://huggingface.co/myshell-ai/OpenVoiceV2/resolve/f36e7edfe1684461a8343844af60babc2efbb727/converter/checkpoint.pth", "9652c27e92b6b2a91632590ac9962ef7ae2b712e5c5b7f4c34ec55ee2b37ab9e"];
-    const script = path.join(root, "scripts", "like.py"), mark = JSON.stringify([1, PRINT[1], TONE[1]]);
+    const script = path.join(root, "scripts", "like.py"), mark = JSON.stringify([2, PRINT[1]]);
     const works = () => tryRun(venvPy, [script, "check", "-", "-"]) === "ok";
-    if (fs.existsSync(lkReady) && fs.readFileSync(lkReady, "utf8") === mark && works()) ok("voices similar to the actors already installed");
+    if (fs.existsSync(lkReady) && fs.readFileSync(lkReady, "utf8") === mark && works()) ok("telling people apart already installed");
     else {
       fs.rmSync(lkReady, { force: true });
       let got = false;
@@ -714,19 +777,14 @@ if (wantSeparation) {
           if (await sum(f) !== want) { fs.rmSync(f, { force: true }); throw new Error(`${path.basename(f)} arrived damaged`); }
         };
         fs.mkdirSync(lk, { recursive: true });
-        await fetchWhole(PRINT, path.join(lk, "campplus.onnx"), "similar voices: voice prints");
-        const pth = path.join(lk, "checkpoint.pth");
-        await fetchWhole(TONE, pth, "similar voices: converter");
-        sh(venvPy, ["-W", "ignore", script, "build", pth, "-"]);
-        fs.rmSync(pth, { force: true }); // (its two models are made)
-        fs.rmSync(path.join(models, "speak", "campplus.onnx"), { force: true }); // its place before
+        await fetchWhole(PRINT, path.join(lk, "campplus.onnx"), "telling people apart");
         got = true;
       } catch (e) {
         incomplete = true; // tried again at the next start
-        console.warn(`  ! The voices similar to the actors could not be installed (${e.message ?? e}): the normal AI voices are used`);
+        console.warn(`  ! Telling people apart could not be installed (${e.message ?? e}): lines are joined without it`);
       }
-      if (got && works()) { fs.writeFileSync(lkReady, mark); ok("voices similar to the actors"); }
-      else if (got) console.warn("  ! The voices similar to the actors do not run on this PC: the normal AI voices are used");
+      if (got && works()) { fs.writeFileSync(lkReady, mark); ok("telling people apart"); }
+      else if (got) console.warn("  ! Telling people apart does not run on this PC: lines are joined without it");
     }
   } else fs.rmSync(lkReady, { force: true });
   if (!sepBroken) try {
@@ -763,81 +821,22 @@ if (wantSeparation) {
 
 // ---------------------------------------------------------------- 7. duplicates and unused files
 
-// Only what the app uses is kept: older versions of a model, second copies, programs and packages nothing
-// uses any more are removed. (lib/pipeline.ts, lib/tools.ts and scripts/separate.py name what is used.)
+// Only what the app uses is kept (scripts/clean.mjs, which start.cmd also runs at every start). Not while the app
+// runs: it may be downloading a model or updating yt-dlp right now.
 step("Removing duplicates and files the app does not use");
-let freed = 0;
-const sizeOf = (p) => {
-  try {
-    const s = fs.lstatSync(p);
-    return s.isDirectory() ? fs.readdirSync(p).reduce((n, e) => n + sizeOf(path.join(p, e)), 0) : s.size;
-  } catch { return 0; }
-};
-function remove(p, why) {
-  const n = sizeOf(p);
-  try {
-    fs.rmSync(p, { recursive: true, force: true, maxRetries: 2 });
-  } catch (e) { return console.log(`  ! could not remove ${path.relative(root, p)} (${e.code}): in use? next time then`); }
-  freed += n;
-  console.log(`  - ${path.relative(root, p)}  (${why}, ${(n / 1e6).toFixed(0)} MB)`);
-}
-/** Removes everything in dir that is not named in keep. */
-function keepOnly(dir, keep, why) {
-  if (!fs.existsSync(dir)) return;
-  const k = keep.map((n) => n.toLowerCase());
-  for (const name of fs.readdirSync(dir)) if (!k.includes(name.toLowerCase())) remove(path.join(dir, name), why);
-}
-
-// programs: one copy of each (not while the app runs: yt-dlp may be updating itself in there)
-if (!appRunning) {
-  keepOnly(bin, ["ffmpeg", "ffprobe", "yt-dlp", "deno", "aria2c"].map((n) => path.basename(inBin(n)))
-    .concat(["whisper", "node", ".yt-dlp-checked"]), "not used by the app");
-}
-// speech models: the three sizes the app offers and the VAD model; any other ggml file is another version
-keepOnly(models, [...Object.values(MODELS), ...(fs.existsSync(path.join(models, MODELS.best)) ? [] : [OLD_BEST]), "ggml-silero-v5.1.2.bin", "hf", "mdx", "torch", "listen", ...(wantSeparation ? ["like", "read"] : [])], "not used by the app");
-keepOnly(path.join(models, "mdx"), ["Kim_Vocal_2.onnx", "cache"], "not used by the app");
-keepOnly(path.join(root, "py"), ["python", "venv", "tmp", "cache", "opencl", "listen"], "not used by the app"); // (src/: voice cloning's code)
-
-// voice models (Hugging Face cache): when a model is updated, the old version stays next to the new one
-// (not while the app runs: it may be downloading a model into there right now)
-const hub = path.join(models, "hf", "hub");
-if (fs.existsSync(hub) && !appRunning) {
-  // only Demucs (scripts/separate.py) comes from here; the rest is voice cloning's (Seed-VC, BigVGAN, Whisper-small)
-  const HUB_MODELS = ["models--adefossez--HTDemucs"];
-  for (const repo of fs.readdirSync(hub).filter((d) => d.startsWith("models--") && !HUB_MODELS.includes(d))) {
-    remove(path.join(hub, repo), "model not used by the app any more");
-    fs.rmSync(path.join(hub, ".locks", repo), { recursive: true, force: true });
-  }
-  for (const repo of fs.readdirSync(hub).filter((d) => d.startsWith("models--"))) {
-    const dir = path.join(hub, repo), refs = path.join(dir, "refs"), snaps = path.join(dir, "snapshots");
-    if (!fs.existsSync(refs) || !fs.existsSync(snaps)) continue;
-    const current = fs.readdirSync(refs, { withFileTypes: true }).filter((r) => r.isFile()) // (refs/pr/ is a folder)
-      .map((r) => fs.readFileSync(path.join(refs, r.name), "utf8").trim());
-    if (!current.length) continue;
-    keepOnly(snaps, current, `older version of ${repo.slice(8).replace("--", "/")}`);
-    // with symbolic links the files live in blobs/: keep the ones the current version links to
-    const used = new Set();
-    const walk = (p) => {
-      for (const e of fs.readdirSync(p, { withFileTypes: true })) {
-        const f = path.join(p, e.name);
-        if (e.isSymbolicLink()) used.add(path.basename(fs.readlinkSync(f)));
-        else if (e.isDirectory()) walk(f);
-      }
-    };
-    walk(snaps);
-    const blobs = path.join(dir, "blobs");
-    if (fs.existsSync(blobs)) keepOnly(blobs, [...used], "older version or unfinished download");
-  }
-}
+const freed = appRunning ? 0 : cleanUnused(root, { separation: wantSeparation, downloads: true });
 
 // Node packages that are not in package-lock.json (left from an older version of the app)
 const lockPkgs = JSON.parse(fs.readFileSync(path.join(root, "package-lock.json"), "utf8")).packages ?? {};
 const nm = path.join(root, "node_modules");
 for (const name of fs.existsSync(nm) ? fs.readdirSync(nm).filter((n) => !n.startsWith(".")) : []) {
   const names = name.startsWith("@") ? fs.readdirSync(path.join(nm, name)).map((s) => `${name}/${s}`) : [name];
-  for (const n of names) if (!lockPkgs[`node_modules/${n}`]) remove(path.join(nm, n), "Node package not used any more");
+  for (const n of names) if (!lockPkgs[`node_modules/${n}`]) {
+    console.log(`  - node_modules/${n}  (not used any more)`);
+    fs.rmSync(path.join(nm, n), { recursive: true, force: true });
+  }
 }
-ok(!freed ? "no duplicates or unused files" : freed >= 1e9 ? `${(freed / 1e9).toFixed(1)} GB freed` : `${Math.ceil(freed / 1e6)} MB freed`);
+ok(freed ? `${sizeText(freed)} freed` : "no old models or programs left");
 
 // ---------------------------------------------------------------- 8. build
 

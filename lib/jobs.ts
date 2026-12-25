@@ -1,5 +1,5 @@
 import { fs, path } from "./rt";
-import { dub, editOnly, knownVoice, prepare, remix, render, separateVoices, voicesAhead, type Meta, type Opts } from "./pipeline";
+import { dub, editOnly, knownVoice, loadSegments, prepare, remix, render, renumbered, saveLines, separateVoices, voicesAhead, type LineIn, type Meta, type Opts } from "./pipeline";
 import { checkStop, stoppable, stopSignal } from "./stop";
 import { JOBS_DIR } from "./tools";
 import { setMaxListeners } from "node:events";
@@ -32,12 +32,13 @@ export type Job = {
 // Microsoft's servers and hardly needs this PC.
 // work: what each job has queued or running, so it can be stopped.
 type Work = { ctl: AbortController; started: boolean; done: Promise<void>; end: () => void; kind: "main" | "separate" | "ahead" };
-type Store = { jobs: Map<string, Job>; queue: Promise<void>; bg?: Promise<void>; ahead?: Promise<void>; work?: Map<string, Set<Work>> };
+type Store = { jobs: Map<string, Job>; queue: Promise<void>; bg?: Promise<void>; ahead?: Promise<void>; work?: Map<string, Set<Work>>;
+  anew?: string[] }; // finished with a voice removed since: voiced again with the normal ones
 const g = globalThis as unknown as { __khmerDub?: Store };
 
 function init(): Store {
   fs.mkdirSync(JOBS_DIR, { recursive: true });
-  const jobs = new Map<string, Job>();
+  const jobs = new Map<string, Job>(), anew: string[] = [];
   for (const id of fs.readdirSync(JOBS_DIR)) {
     const f = path.join(JOBS_DIR, id, "job.json");
     if (!fs.existsSync(f)) continue;
@@ -50,13 +51,15 @@ function init(): Store {
       continue;
     }
     job.task = undefined; // a background task does not survive a restart; it is started again when needed
+    if ((job.opts.voice as string) === "like" && job.status === "done") anew.push(job.id);
+    for (const old of ["like", "real"]) fs.rmSync(path.join(JOBS_DIR, id, "tts", old), { recursive: true, force: true }); // that choice's sound files
     job.opts.voice = knownVoice(job.opts.voice); // made when voice cloning was a choice: boy or girl voices now
     if (job.status === "queued" || job.status === "running") {
       Object.assign(job, { status: "error", error: "Server restarted while this job was running" });
     }
     jobs.set(job.id, job);
   }
-  return { jobs, queue: Promise.resolve() };
+  return { jobs, queue: Promise.resolve(), anew };
 }
 
 const store = (g.__khmerDub ??= init());
@@ -136,7 +139,7 @@ async function runPrepare(job: Job) {
     job.status = "running";
     save(job);
     const report = reporter(job);
-    job.meta = await prepare(jobDir(job.id), job.opts, report);
+    job.meta = await prepare(jobDir(job.id), job.opts, report, (of) => startSeparate(job, of));
     checkStop();
     report("review", 1, "");
     if (editOnly(job.opts)) { // nothing to voice: straight to the editor
@@ -153,7 +156,11 @@ async function runPrepare(job: Job) {
       startAhead(job);
       return;
     }
-  } catch (e) { fail(job, e); return; }
+  } catch (e) {
+    if (stopSignal()?.aborted) void stopWork(job, (w) => w.kind === "separate"); // started along the way: stops with it
+    fail(job, e);
+    return;
+  }
   await runDub(job);
 }
 
@@ -257,14 +264,14 @@ export function startRender(job: Job, sound = false) {
 }
 
 /** Separate the original voices from the music, without touching the job's state (the editor keeps working). */
-export function startSeparate(job: Job) {
+export function startSeparate(job: Job, of: Pick<Meta, "input" | "duration"> = job.meta!) {
   if (job.task) return;
   Object.assign(job, { task: { name: "separate", progress: 0, message: "Waiting to separate voices from music" }, taskError: undefined });
   save(job);
   const lane = (fn: () => Promise<void>) => { store.bg = (store.bg ?? Promise.resolve()).then(fn, fn); };
   lane(stoppableWork(job, async () => {
     try {
-      await separateVoices(jobDir(job.id), job.meta!, (_stage, progress, message) => (job.task = { name: "separate", progress, message }));
+      await separateVoices(jobDir(job.id), of, (_stage, progress, message) => (job.task = { name: "separate", progress, message }));
     } catch (e) {
       console.error(e);
       if (!stopSignal()?.aborted) job.taskError = e instanceof Error ? e.message : String(e);
@@ -284,11 +291,39 @@ function startAhead(job: Job) {
   store.ahead = (store.ahead ?? Promise.resolve()).then(work, work);
 }
 
+/** Saves the editor's lines. When their numbers change, voices being made ahead stop first (they are kept by number) and go on after. */
+export async function storeLines(job: Job, lines: LineIn[]) {
+  const moved = renumbered(lines, loadSegments(jobDir(job.id)).length);
+  if (moved) await stopWork(job, (w) => w.kind === "ahead");
+  await saveLines(jobDir(job.id), lines);
+  if (job.meta) job.meta.segments = lines.length;
+  save(job);
+  if (moved && job.status === "review") startAhead(job);
+}
+
 /** `only`: the voices of just these lines (one that failed, retried on its own). */
-export function startDub(job: Job, only?: number[]) {
+export function startDub(job: Job, only?: number[], lines?: LineIn[]) {
   // the voices made ahead end here (two at once would write the same files); the lines finished so far are kept
   const ahead = stopWork(job, (w) => w.kind === "ahead");
   Object.assign(job, { action: "voices", status: "queued", stage: "queued", progress: 0, message: waiting(job), error: undefined });
   save(job);
-  enqueue(job, async () => { await ahead; await runDub(job, only); });
+  // the lines are saved now, not when its turn comes: they must not be lost when it is stopped while it waits
+  const stored = (async () => {
+    if (!lines) return;
+    if (renumbered(lines, loadSegments(jobDir(job.id)).length)) await ahead;
+    await saveLines(jobDir(job.id), lines);
+    job.meta!.segments = lines.length;
+  })();
+  stored.catch(() => {}); // told below and by the caller
+  enqueue(job, async () => {
+    await ahead;
+    try { await stored; } catch (e) { fail(job, e); return; }
+    await runDub(job, only);
+  });
+  return stored;
+}
+
+// (once, at the start of the server; not while the app is being built)
+if (store.anew?.length && process.env.NEXT_PHASE !== "phase-production-build") {
+  for (const id of store.anew.splice(0)) startDub(jobs.get(id)!);
 }

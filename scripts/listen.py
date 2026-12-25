@@ -3,13 +3,12 @@ Fast speech recognition for the Khmer dubber (CPU). Started by lib/stems.ts for 
 the work when this is not installed or fails.
 
   python listen.py listen <request.json> <result.json>
-  python listen.py words <request.json> <result.json>
   python listen.py check - -              (does everything load? npm run setup asks)
+  python listen.py sense - -              (the same for SenseVoice)
+  python listen.py europe - -             (the same for Parakeet)
 
 listen    {"wav", "language", "careful"}   16 kHz mono WAV; "zh", "en" or "auto"
           Gives whisper.cpp's JSON: lines with the time of every word, in ms.
-words     {"clips": [files of 16-bit mono sound], "rate", "language"} -> {"words": [text, ...]}
-          The words said in each short sound, "" for a laugh, a cry, a gasp ("ah", "haha" are not words here).
 
 Whisper large-v3-turbo in two halves: listening (the encoder, three quarters of the work) on Intel's OpenVINO, which
 does it ~3 times faster than whisper.cpp; writing the words on faster-whisper. Scored against a film's own Chinese
@@ -18,6 +17,10 @@ Speech cut at its silences is written in pieces of up to 28 s, eight at a time: 
 the other (24 and 25 wrong characters of the 925 in four minutes of subtitles). The Intel graphics beside the processor
 gained nothing: both wait for the same memory. A piece that comes back doubtful is heard again the careful way, as is all sound that is not
 cut at silences ("careful": always so).
+
+Chinese is heard by SenseVoice Small (models/sense) when it is installed: 230 wrong characters of 3245 in six scenes of a film,
+Whisper 473, in a quarter of the time, and it writes punctuation. Whisper still hears every other language, the parts that
+came back without words ("careful"), and everything when SenseVoice is missing or fails.
 
 Progress is printed as "PROGRESS <done> <total>".
 """
@@ -102,14 +105,158 @@ def checked(model, audio, clips, segments, language, usual):
         yield from of(*clips[k], said if k == n else [])
 
 
+SENSE = os.path.join(ROOT, "models", "sense")
+
+
+def sense(language):
+    """SenseVoice Small (FunAudioLLM, Alibaba Group; FunASR Model License 1.1)."""
+    sys.path.insert(0, os.path.join(ROOT, "py", "sense"))
+    import sherpa_onnx
+    return sherpa_onnx.OfflineRecognizer.from_sense_voice(
+        model=os.path.join(SENSE, "model.int8.onnx"), tokens=os.path.join(SENSE, "tokens.txt"), num_threads=1, language=language, use_itn=True)
+
+
+def hear_chinese(audio, language):
+    """The lines when Chinese is spoken; None when it is another language (Whisper listens then)."""
+    clips = pieces(audio)
+    if not clips:
+        return None
+
+    def hear(model, a, b):
+        s = model.create_stream()
+        s.accept_waveform(16000, audio[a:b])
+        model.decode_stream(s)
+        return s.result
+
+    if language == "auto":  # what the longest pieces are in
+        model, votes = sense("auto"), {}
+        for a, b in sorted(clips, key=lambda c: c[0] - c[1])[:6]:
+            lang = hear(model, a, b).lang
+            votes[lang] = votes.get(lang, 0) + b - a
+        if votes.get("<|zh|>", 0) < 0.7 * sum(votes.values()):
+            return None
+    model = sense("zh")
+    total, heard, last = sum(b - a for a, b in clips) / 16000, 0.0, 0.0
+    found = [None] * len(clips)
+    # four pieces at once on one thread each: faster than one after the other on many threads (8.9 s, 12.3 s)
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    with ThreadPoolExecutor(max(1, min(4, (os.cpu_count() or 4) // 2))) as pool:
+        jobs = {pool.submit(hear, model, a, b): n for n, (a, b) in enumerate(clips)}
+        for job in as_completed(jobs):
+            n = jobs[job]
+            found[n] = job.result()
+            heard += (clips[n][1] - clips[n][0]) / 16000
+            if time.time() - last > 0.5:
+                last = time.time()
+                print(f"PROGRESS {int(heard)} {max(1, int(total))}", flush=True)
+    lines = []
+    for (a, b), r in zip(clips, found):
+        if not re.search(r"[\u3400-\u9fff]", r.text) and "Speech" not in r.event:
+            continue  # music or noise taken for a word
+        words, times = [], list(r.timestamps) + [(b - a) / 16000]
+
+        def line():
+            if any(re.search(r"\w", w["text"]) for w in words):
+                lines.append({"text": "".join(w["text"] for w in words), "tokens": list(words),
+                              "offsets": {"from": words[0]["offsets"]["from"], "to": words[-1]["offsets"]["to"]}})
+            words.clear()
+
+        for k, token in enumerate(r.tokens):
+            # a token's start is known, not its end: the next one's start, a character takes 0.4 s at most
+            at = times[k]
+            to = min(max(times[k + 1], at + 0.05), at + (0.4 if re.search(r"\w", token) else 0.05), times[-1])
+            token = token.replace("\u2581", " ")
+            words.append({"text": token, "offsets": {"from": int((a / 16000 + at) * 1000), "to": int((a / 16000 + max(at, to)) * 1000)}})
+            # a phrase ends (it writes far more commas than full stops); lib/pipeline.ts joins those one person says in one go
+            if token.strip() in ("。", "？", "！", "?", "!", "，", ","):
+                line()
+        line()
+    return {"result": {"language": "zh"}, "transcription": lines} if lines else None
+
+
+EUROPE = os.path.join(ROOT, "models", "europe")
+EUROPEAN = set("en es fr de it pt nl pl ru uk cs sk sl hr bg ro hu el da sv fi et lv lt mt".split())
+
+
+def parakeet():
+    """Parakeet TDT 0.6B v3 (NVIDIA, CC-BY-4.0)."""
+    sys.path.insert(0, os.path.join(ROOT, "py", "sense"))
+    import sherpa_onnx
+    of = lambda name: os.path.join(EUROPE, name)  # noqa: E731
+    return sherpa_onnx.OfflineRecognizer.from_transducer(encoder=of("encoder.int8.onnx"), decoder=of("decoder.int8.onnx"),
+                                                         joiner=of("joiner.int8.onnx"), tokens=of("tokens.txt"), num_threads=1, model_type="nemo_transducer")
+
+
+def hear_european(audio, clips, language):
+    """The lines in one of 25 European languages, in a quarter of Whisper's time. A stretch without words is heard again by Whisper (lib/pipeline.ts)."""
+    from concurrent.futures import ThreadPoolExecutor
+    model, total, heard, last, lines = parakeet(), sum(b - a for a, b in clips) / 16000, 0.0, 0.0, []
+
+    def hear(clip):
+        s = model.create_stream()
+        s.accept_waveform(16000, audio[clip[0]:clip[1]])
+        model.decode_stream(s)
+        return s.result
+
+    def line(words):
+        if any(re.search(r"\w", w["text"]) for w in words):
+            lines.append({"text": "".join(w["text"] for w in words), "tokens": words,
+                          "offsets": {"from": words[0]["offsets"]["from"], "to": words[-1]["offsets"]["to"]}})
+
+    with ThreadPoolExecutor(max(1, min(6, (os.cpu_count() or 4) // 2))) as pool:
+        for (a, b), r in zip(clips, pool.map(hear, clips)):
+            words, times = [], list(r.timestamps) + [(b - a) / 16000]
+            for k, token in enumerate(r.tokens):
+                token = token.replace("\u2581", " ")
+                # a token's start is known; it ends at the next one's, after 0.4 s at most
+                at, to = int((a / 16000 + times[k]) * 1000), int((a / 16000 + min(max(times[k + 1], times[k] + 0.05), times[k] + 0.4)) * 1000)
+                if token.startswith(" ") or not words:
+                    words.append({"text": token if token.startswith(" ") else " " + token, "offsets": {"from": at, "to": to}})
+                else:  # the rest of a word, or its punctuation (which has no sound of its own)
+                    words[-1]["text"] += token
+                    if re.search(r"\w", token):
+                        words[-1]["offsets"]["to"] = to
+            some = []
+            for w in words:
+                long = some and w["offsets"]["to"] - some[0]["offsets"]["from"] > 7000 and some[-1]["text"].endswith(",")
+                if some and (re.search(r"[.?!\u2026]$", some[-1]["text"]) or long or w["offsets"]["from"] - some[-1]["offsets"]["to"] > 700):
+                    line(some)
+                    some = []
+                some.append(w)
+            line(some)
+            heard += (b - a) / 16000
+            if time.time() - last > 0.5:
+                last = time.time()
+                print(f"PROGRESS {int(heard)} {max(1, int(total))}", flush=True)
+    return {"result": {"language": language}, "transcription": lines}
+
+
 def cmd_listen(req):
     audio, rate = sf.read(req["wav"], dtype="float32")
     if rate != 16000 or audio.ndim != 1:
         raise ValueError(f"expected 16 kHz mono, got {rate} Hz, {audio.ndim} dimensions")
+    if not req.get("careful") and req["language"] in ("zh", "auto") and os.path.exists(os.path.join(SENSE, ".ready")):
+        try:
+            got = hear_chinese(audio, req["language"])
+            if got:
+                return got
+        except Exception as e:  # noqa: BLE001 - Whisper does it then
+            print(f"SenseVoice failed, Whisper listens: {e}", file=sys.stderr, flush=True)
     language = None if req["language"] == "auto" else req["language"]
+    clips = [] if req.get("careful") else pieces(audio)
+    european = lambda code: clips and code in EUROPEAN and os.path.exists(os.path.join(EUROPE, ".ready"))  # noqa: E731
+
+    def quickly(code):
+        try:
+            return hear_european(audio, clips, code)
+        except Exception as e:  # noqa: BLE001 - Whisper does it then
+            print(f"Parakeet failed, Whisper listens: {e}", file=sys.stderr, flush=True)
+
+    got = quickly(language) if european(language) else None
+    if got:
+        return got
     model, total, lines, last = load(), len(audio) / rate, [], 0.0
     usual = {"beam_size": 5, "word_timestamps": True, "condition_on_previous_text": False}  # each stretch on its own: no endless repeats
-    clips = [] if req.get("careful") else pieces(audio)
     heard = [0.0, 0]  # seconds written, pieces listened to
 
     def progress():  # listening is well over half of the work, and eight pieces are listened to before their words come
@@ -119,6 +266,9 @@ def cmd_listen(req):
     if clips:
         if language is None:
             language = model.detect_language(audio, language_detection_segments=3)[0]
+            got = quickly(language) if european(language) else None
+            if got:
+                return got
         encode_one = model.encode
 
         def encode(features):
@@ -147,34 +297,20 @@ def cmd_listen(req):
     return {"result": {"language": info.language}, "transcription": lines}
 
 
-# what recognisers write for a laugh, a sob, a gasp, a groan
-SOUNDS = re.compile(r"[啊哈呵嗯哦噢喔呜嗚唉哎嘿哼呀喂嗨咳吼哇嘻欸诶呃额呼嘘嘶哟]|\b(?:a+h*|o+h*|u+h*|(?:ha|he|hi|ho)+h?|e+h|h?m+|hey|hu+h|wow|ow|ugh|argh)\b", re.I)
+def cmd_sense(_req):  # does SenseVoice load and run? (npm run setup asks)
+    return works(sense("zh"))
 
 
-def cmd_words(req):
-    rate, said = int(req["rate"]), []
-    clips = [np.fromfile(f, np.int16).astype(np.float32) / 32768 for f in req["clips"]]
-    language = None if req["language"] not in ("zh", "en") else req["language"]
-    import torch
-    import torchaudio
-    clips = [torchaudio.functional.resample(torch.from_numpy(c), rate, 16000).numpy() for c in clips]
-    model, gap, n = load(), np.zeros(16000, np.float32), 0
-    while n < len(clips):  # as many as fit in the 30 s the model hears at once, a second of silence between them
-        batch, spans, at = [], [], 0
-        while n < len(clips) and (not batch or at + len(clips[n]) <= 28 * 16000):
-            c = clips[n]
-            batch += [c / max(1e-4, float(np.abs(c).max(initial=0))) * 0.5, gap]
-            spans.append((at / 16000 - 0.5, (at + len(c)) / 16000 + 0.5))
-            at += len(c) + len(gap)
-            n += 1
-        lines, _ = model.transcribe(np.concatenate(batch), language=language, beam_size=1, word_timestamps=True,
-                                    condition_on_previous_text=False)
-        words = [w for s in lines for w in s.words or []]
-        for a, b in spans:
-            text = "".join(w.word for w in words if a <= (w.start + w.end) / 2 < b)
-            said.append("".join(re.findall(r"\w", SOUNDS.sub("", text))))
-        print(f"PROGRESS {n} {len(clips)}", flush=True)
-    return {"words": said}
+def cmd_europe(_req):  # the same for Parakeet
+    return works(parakeet())
+
+
+def works(model):
+    s = model.create_stream()
+    s.accept_waveform(16000, np.zeros(16000, np.float32))
+    model.decode_stream(s)
+    print("ok")
+    return {}
 
 
 def cmd_check(_req):
@@ -186,7 +322,7 @@ def cmd_check(_req):
 if __name__ == "__main__":
     command, req_path, res_path = sys.argv[1:4]
     request = {} if req_path == "-" else json.load(open(req_path, encoding="utf-8"))
-    result = {"listen": cmd_listen, "words": cmd_words, "check": cmd_check}[command](request)
+    result = {"listen": cmd_listen, "check": cmd_check, "sense": cmd_sense, "europe": cmd_europe}[command](request)
     if res_path != "-":
         with open(res_path, "w", encoding="utf-8") as f:
             json.dump(result, f, ensure_ascii=False)

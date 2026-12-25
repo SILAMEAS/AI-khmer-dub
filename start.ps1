@@ -116,6 +116,10 @@ if (-not (Test-NodeOk)) {
   }
 }
 
+# Models and programs of older versions that nothing uses any more: removed before anything new is downloaded
+# (a PC that has just pulled new code), and looked for again at every start - it takes a moment.
+node scripts\clean.mjs
+
 # 2. Setup: the first time, and again when the installer or the packages changed (e.g. after git pull).
 #    npm run setup writes .setup-done.json with the same fingerprint when it finishes.
 $marker = ".setup-done.json"

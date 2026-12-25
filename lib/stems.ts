@@ -2,7 +2,7 @@
  * Bridge to the Python workers, installed by: npm run setup (start.cmd).
  * scripts/separate.py takes the original voices apart from the music and effects, so the dub can remove or lower
  * them on their own; scripts/listen.py recognises speech, faster than whisper.cpp;
- * scripts/like.py makes a Khmer line sound like the actor, quickly, and tells people apart.
+ * scripts/like.py tells people apart by their voices.
  */
 import { fs, fsp, path } from "./rt";
 import { orStop } from "./stop";
@@ -34,27 +34,19 @@ export const readPicture = (jd: string, input: string, size: { width: number; he
     { input, ...size, from, to, language, ffmpeg: tool("ffmpeg") }, onProgress, READ, false);
 
 // models/like/.ready: written by setup only once its files are there, whole, and work
-export const likeAvailable = () => separationAvailable() && fs.existsSync(LIKE) && fs.existsSync(path.join(MODELS_DIR, "like", ".ready"));
+export const peopleAvailable = () => separationAvailable() && fs.existsSync(LIKE) && fs.existsSync(path.join(MODELS_DIR, "like", ".ready"));
 
 /** How much each phrase and the next one sound like the same person (null: can't be told). */
 export const turns = (jd: string, wav: string, phrases: [number, number][], onProgress: (f: number) => void) =>
   worker<{ same: (number | null)[] }>("turns", jd, { wav, phrases }, onProgress, LIKE, false);
 
-export type LikeItem = { n: number; src: string; out: string };
-/** Made Khmer lines (`src`) changed to the sound of the person who says line `n` (vocals.wav has to be there). */
-export const soundLike = (jd: string, lines: [number, number, string][], items: LikeItem[], onProgress: (f: number) => void, onLine: (n: number) => void) =>
-  worker<object>("like", jd, { vocals: path.join(jd, VOCALS), lines, items }, onProgress, LIKE, false, (l) => {
-    const m = l.match(/^DONE (\d+)/);
-    if (m) onLine(+m[1]);
-  });
-
-/** The words said in short sounds (16-bit mono files), "" for a laugh, a cry or a gasp. */
-export const wordsIn = (jd: string, clips: string[], rate: number, language: string, onProgress: (f: number) => void) =>
-  worker<{ words: string[] }>("words", jd, { clips, rate, language }, onProgress, LISTEN, false);
+/** Who says each line, numbered from the one who talks most (null: can't be told). */
+export const people = (jd: string, wav: string, lines: [number, number][]) =>
+  worker<{ who: (number | null)[] }>("people", jd, { wav, lines }, () => {}, LIKE, false);
 
 /** Runs one worker command; `onProgress` gets 0..1. Request and result travel as JSON files in the job folder. */
 async function worker<T>(cmd: string, jd: string, req: object, onProgress: (frac: number) => void, script = SCRIPT,
-                         background = true, onLine?: (line: string) => void): Promise<T> {
+                         background = true): Promise<T> {
   if (script === SCRIPT && !separationAvailable()) {
     throw new Error("Separating voices from music is not installed - close the app and run start.cmd again (setup installs it)");
   }
@@ -74,7 +66,6 @@ async function worker<T>(cmd: string, jd: string, req: object, onProgress: (frac
     onLine: (l) => {
       const m = l.match(/^PROGRESS (\d+) (\d+)/);
       if (m && +m[2] > 0) onProgress(+m[1] / +m[2]);
-      else onLine?.(l);
     },
   });
   const res = JSON.parse(await fsp.readFile(resFile, "utf8")) as T;

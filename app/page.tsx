@@ -7,7 +7,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   api, ApiError, clock, DEFAULT_EDIT, DEFAULT_MIX, fullEdit, fullMix, newMix, makePlayhead, parseTime, uploadFile, usePlayhead, type EditOpts,
-  type Job, type Mix, type Playhead, type Segment, type Voice, type VoiceChoice,
+  joinLines, newId, retimeLine, sameLine, splitLine, type Job, type Mix, type Playhead, type Segment, type Voice, type VoiceChoice,
 } from "./editor/common";
 import {
   addCuts, Batch, CutList, DEFAULT_THUMB, EditPanel, Glossary, StickerLibrary, StickerSettings, ThumbnailMaker, ThumbnailStyle,
@@ -22,6 +22,7 @@ import { Player } from "./editor/Player";
 import { Timeline } from "./editor/Timeline";
 import { LinkBox } from "./editor/link";
 import { adviceFor, Problems } from "./editor/problems";
+import { Characters, GeminiKey, ImportKhmer, OwnSubtitles, Storage, TellMe, tell, TranslateAll, type OwnFile } from "./editor/helpers";
 
 type Tab = "media" | "edit" | "voice" | "captions" | "text" | "stickers" | "filters" | "effects" | "audio" | "logo" | "thumb" | "export";
 const TABS: [Tab, string, string][] = [
@@ -44,11 +45,10 @@ const DOWNLOADS: [string, string, string][] = [
 ];
 const CARDS: Record<VoiceChoice, [string, string, string, string]> = {
   auto: ["auto", "🎭", "Auto", "Boy or girl, like each speaker"],
-  like: ["auto", "✨", "Similar to actor", "Fast: a Khmer voice coloured like each actor"],
   male: ["boy", "👦", "Boy", "Piseth"],
   female: ["girl", "👧", "Girl", "Sreymom"],
 };
-const KM_LABEL: Record<VoiceChoice, string> = { auto: "ស្វ័យប្រវត្តិ", like: "ស្រដៀងតួអង្គ", male: "ប្រុស", female: "ស្រី" };
+const KM_LABEL: Record<VoiceChoice, string> = { auto: "ស្វ័យប្រវត្តិ", male: "ប្រុស", female: "ស្រី" };
 const PREFS = "khmerDubPrefs", LAYOUT = "khmerDubLayout";
 
 /** Sizes of the resizable parts (pixels): left panel, right panel, timeline. */
@@ -197,7 +197,7 @@ export default function Studio() {
   const [job, setJob] = useState<Job | null>(null);
   const [pollKey, setPollKey] = useState(0);
   const [history, setHistory] = useState<Job[]>([]);
-  const [canLike, setCanLike] = useState(false); // ... or in AI voices changed to be like theirs
+  const [canFind, setCanFind] = useState(false); // people told apart by their voices
   const [canSplit, setCanSplit] = useState(false); // the original voices can be removed (not only lowered)
 
   // new project: the video to dub (or only to edit), from a file, a link or many at once
@@ -209,6 +209,8 @@ export default function Studio() {
   const [sourceLang, setSourceLang] = useState("auto");
   const [textFrom, setTextFrom] = useState("auto");
   const [canRead, setCanRead] = useState(false);
+  const [own, setOwn] = useState<OwnFile | null>(null); // a subtitle file given with the new video
+  const [gemini, setGemini] = useState(false); // there is a key: Gemini translates
   const [quality, setQuality] = useState("best");
   const [review, setReview] = useState(true);
   const [trim, setTrim] = useState({ from: 0, to: 0 });
@@ -298,8 +300,8 @@ export default function Studio() {
       const p = JSON.parse(localStorage.getItem(PREFS) || "null");
       if (p) { setMix(newMix(p.mix)); setRate(p.rate ?? 0); setMatch(p.match !== false); }
     } catch {}
-    api<{ separate: boolean; like: boolean; read: boolean }>("/api/capabilities").then((c) => {
-      setCanSplit(c.separate); setCanLike(c.like); setCanRead(c.read);
+    api<{ separate: boolean; people: boolean; read: boolean }>("/api/capabilities").then((c) => {
+      setCanSplit(c.separate); setCanFind(c.people); setCanRead(c.read);
     }).catch(() => {});
     loadHistory();
     // a project opened by its link, optionally at a tool and a moment: ?job=<id>&tab=filters&t=30
@@ -356,6 +358,8 @@ export default function Studio() {
   useEffect(() => setSynced(""), [jobId]);
   const sentSegs = useRef<Segment[] | null>(null); // the lines as last sent to be voiced
   const baseRef = useRef<Segment[] | null>(null);
+  // The lines have an id each, so they can be split and joined: this is their order on the server (its numbers).
+  const onServer = useRef<string[]>([]);
   const openId = useRef(jobId); // the project open now (a late answer for another one is ignored)
   openId.current = jobId;
   useEffect(() => { sentSegs.current = null; baseRef.current = null; }, [jobId]);
@@ -370,13 +374,19 @@ export default function Studio() {
     api<Segment[]>(`/api/jobs/${job.id}/segments`).then((saved) => {
       if (openId.current !== job.id) return; // another project was opened meanwhile
       const before = sentSegs.current ?? baseRef.current;
-      baseRef.current = saved;
-      setBaseSegs(saved);
+      const known = !first && before?.length === saved.length;
+      const now = saved.map((x, i) => ({ ...x, id: known ? before![i].id : newId() }));
+      baseRef.current = now;
+      onServer.current = now.map((x) => x.id!);
+      setBaseSegs(now);
       setSegs((local) => {
-        if (first || !local || !before || local.length !== saved.length) return saved;
-        // a line changed since it was sent keeps your change; the others take what was saved
-        const differs = (a: Segment, b: Segment) => a.km !== b.km || a.voice !== b.voice;
-        return saved.map((x, i) => (differs(local[i], before[i]) ? { ...x, km: local[i].km, voice: local[i].voice } : x));
+        if (!known || !local) return now;
+        // a line changed since it was sent (also split or joined) keeps your change; the others take what was saved
+        const was = new Map(before!.map((x) => [x.id, x])), is = new Map(now.map((x) => [x.id, x]));
+        return local.map((x) => {
+          const b = was.get(x.id), n = is.get(x.id!);
+          return !n || !b ? x : sameLine(x, b) && x.who === b.who ? n : { ...x, f0: n.f0, db: n.db, voice: x.voice === b.voice ? n.voice : x.voice };
+        });
       });
     }).catch(() => {});
   }, [jobVersion]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -384,14 +394,25 @@ export default function Studio() {
   // ---------------------------------------------------------------- what changed
   const edited = useMemo(() => {
     const out = new Set<number>();
-    segs?.forEach((s, i) => {
-      const b = baseSegs?.[i];
-      if (b && (b.km !== s.km || b.voice !== s.voice)) out.add(i);
-    });
+    if (!segs || !baseSegs) return out;
+    const base = new Map(baseSegs.map((b) => [b.id, b]));
+    segs.forEach((s, i) => { const b = base.get(s.id); if (!b || !sameLine(b, s)) out.add(i); });
     return out;
   }, [segs, baseSegs]);
+  const linesMoved = !!segs && !!baseSegs && (segs.length !== baseSegs.length || segs.some((s, i) => s.id !== baseSegs[i].id));
+  // who says a line changes no voice: only saved
+  const whoChanged = useMemo(() => {
+    if (!segs || !baseSegs) return false;
+    const base = new Map(baseSegs.map((b) => [b.id, b.who ?? ""]));
+    return segs.some((s) => base.has(s.id) && base.get(s.id) !== (s.who ?? ""));
+  }, [segs, baseSegs]);
+  /** The lines as the server takes them: each with its number there, none for one made by splitting. */
+  const linesOut = (list: Segment[]) => {
+    const at = new Map(onServer.current.map((id, i) => [id, i]));
+    return list.map(({ id, ...s }) => ({ ...s, was: at.get(id!) }));
+  };
   const stemsWanted = mix.split && bgMode === "duck";
-  const voicesChanged = !!job && job.status === "done" && (edited.size > 0 || voice !== job.opts.voice
+  const voicesChanged = !!job && job.status === "done" && (edited.size > 0 || linesMoved || voice !== job.opts.voice
     || match !== (job.opts.match !== false) || rate !== (job.opts.rate ?? 0));
   // (only worked out again when the settings or the job change, not each time a line is typed in)
   const settingsNow = useMemo(() => JSON.stringify([look, mix, bgMode, edit]), [look, mix, bgMode, edit]);
@@ -420,6 +441,7 @@ export default function Studio() {
   /** Settings of a new project, as sent with it (also for each project of a batch). */
   const newParams = (withTrim = true): Record<string, string> => ({
     sourceLang, textFrom, quality, voice, match: String(match), rate: String(rate), bgMode, review: String(review), mode: projectMode,
+    ...(own && withTrim && projectMode === "dub" && { subs: own.id }),
     burn: String(look.burn), sub: JSON.stringify(look.sub), logo: JSON.stringify(look.logo), out: JSON.stringify(look.out),
     fx: JSON.stringify(look.fx),
     // only edited: the video's own sound at full level (nothing to remove for a Khmer voice)
@@ -443,7 +465,7 @@ export default function Studio() {
         j = await api<Job>("/api/jobs", { method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ ...params, url: url.trim() }) });
       }
-      setFile(null); setUrl(""); setTrim({ from: 0, to: 0 });
+      setFile(null); setUrl(""); setTrim({ from: 0, to: 0 }); setOwn(null);
       openJob(j.id);
       loadHistory();
     } catch (e) { setErr((e as Error).message); } finally { setBusy(false); setUploadPct(null); }
@@ -457,16 +479,43 @@ export default function Studio() {
     setErr("");
     if (!auto) videoRef.current?.pause(); // made by itself: the video keeps playing
     const body: Record<string, unknown> = settingsBody();
-    if (segs) body.segments = segs.map((s, i) => ({ i, km: s.km, voice: s.voice }));
-    sentSegs.current = segs;
+    if (segs?.length) body.lines = linesOut(segs);
+    const id = jobId;
     try {
-      await api(`/api/jobs/${jobId}/dub`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      await saving.current; // lines being saved: their numbers change
+      if (segs?.length) body.lines = linesOut(segs);
+      await api(`/api/jobs/${id}/dub`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      if (openId.current !== id) return;
+      if (segs) { sentSegs.current = segs; onServer.current = segs.map((s) => s.id!); }
       setPollKey((k) => k + 1);
     } catch (e) {
       setPendingExport(false); // no new voices: no export waiting for them
       setErr((e as Error).message);
     } finally { acting.current = false; }
   }
+
+  // While the translation is checked (no voices yet), and for who says a line, changes are saved by themselves.
+  const saving = useRef<Promise<void>>(Promise.resolve());
+  const keepLines = !!job && !!segs?.length && synced === job.id
+    && (job.status === "review" ? edited.size > 0 || linesMoved || whoChanged : job.status === "done" && whoChanged && !voicesChanged);
+  useEffect(() => {
+    if (!keepLines || !job || !segs) return;
+    const id = job.id, lines = segs;
+    const t = setTimeout(() => {
+      saving.current = saving.current.then(async () => {
+        if (acting.current || openId.current !== id) return;
+        try {
+          await api(`/api/jobs/${id}/segments`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ lines: linesOut(lines) }) });
+          if (openId.current !== id) return;
+          onServer.current = lines.map((s) => s.id!);
+          baseRef.current = lines; sentSegs.current = null;
+          setBaseSegs(lines);
+          setPollKey((k) => k + 1); // the list of problems follows
+        } catch (e) { setErr(`Your changes are not saved yet: ${(e as Error).message}`); }
+      });
+    }, 1500);
+    return () => clearTimeout(t);
+  }, [keepLines, segs]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A changed voice, speed or "sound like the speaker" is applied by itself; edited lines too, once you stop
   // typing. Only what changed is made again, and the preview then plays the new voices.
@@ -500,7 +549,7 @@ export default function Studio() {
 
   // Changes that are only in the editor (not yet sent with new voices or an export) are lost when the page
   // closes or another project opens: ask first.
-  const unsaved = !!job && ready && synced === job.id && (edited.size > 0 || settingsNow !== settingsJob);
+  const unsaved = !!job && ready && synced === job.id && (edited.size > 0 || linesMoved || whoChanged || settingsNow !== settingsJob);
   useEffect(() => {
     if (!unsaved) return;
     const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ""; };
@@ -527,14 +576,19 @@ export default function Studio() {
     if (!job?.meta) return retryFirstStep();
     if (!failedExport) return makeVoices();
     // lines or voices changed since the export failed: those are made first, the export follows
-    if (!editOnly && (edited.size > 0 || voiceSettingsChanged)) { setPendingExport(true); return makeVoices(); }
+    if (!editOnly && (edited.size > 0 || linesMoved || voiceSettingsChanged)) { setPendingExport(true); return makeVoices(); }
     return exportVideo();
   };
   const againLabel = failedExport ? "↻ Retry export" : job?.meta ? "↻ Retry Khmer voice" : "↻ Try again";
   const voiceWarning = job?.status === "error" ? (job.meta && job.error) || "" : "";
   // Lines with a problem, looked up by the server in the files. One edited since is on its way to a new voice; one
   // whose text was emptied or put right in the editor is no longer a problem.
-  const issues = useMemo(() => (ready ? job?.issues ?? [] : []).filter((x) => !edited.has(x.line)), [ready, job?.issues, edited]);
+  // (the server's numbers are those of the saved lines: a split or join above shifts them here)
+  const issues = useMemo(() => {
+    if (!ready || !segs || !baseSegs) return [];
+    const at = new Map(segs.map((s, i) => [s.id, i]));
+    return (job?.issues ?? []).flatMap((x) => { const line = at.get(baseSegs[x.line]?.id); return line === undefined || edited.has(line) ? [] : [{ ...x, line }]; });
+  }, [ready, job?.issues, edited, segs, baseSegs]);
   const bad = useMemo(() => new Map(issues.map((x) => [x.line, x.why])), [issues]);
   const missing = issues.filter((x) => x.kind === "voice");
   /** The voice of one line once more; the others are not touched. */
@@ -543,7 +597,7 @@ export default function Studio() {
     acting.current = true;
     setErr("");
     try {
-      await api(`/api/jobs/${jobId}/voice`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ lines: [line] }) });
+      await api(`/api/jobs/${jobId}/voice`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ lines: [onServer.current.indexOf(segs?.[line]?.id ?? "")] }) });
       setPollKey((k) => k + 1);
     } catch (e) { setErr((e as Error).message); } finally { acting.current = false; }
   }
@@ -551,12 +605,12 @@ export default function Studio() {
   const [translating, setTranslating] = useState<number | null>(null);
   async function retryText(line: number) {
     if (!jobId || !segs?.[line] || translating !== null) return;
-    const id = jobId, was = segs[line].km;
+    const id = jobId, was = segs[line].km, lineId = segs[line].id;
     setTranslating(line); setErr("");
     try {
       const { km } = await api<{ km: string }>(`/api/jobs/${id}/translate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: segs[line].text }) });
       // not over something typed meanwhile, nor into another project
-      if (openId.current === id) setSegs((ss) => ss && ss.map((x, k) => (k === line && x.km === was ? { ...x, km } : x)));
+      if (openId.current === id) setSegs((ss) => ss && ss.map((x) => (x.id === lineId && x.km === was ? { ...x, km } : x)));
     } catch (e) { setErr(`Line ${line + 1}: ${(e as Error).message}`); } finally { setTranslating(null); }
   }
   // the step that gets the words says how, once that is known
@@ -596,6 +650,16 @@ export default function Studio() {
   // the browser tab tells how far it is, so you can work elsewhere meanwhile
   const tabTitle = !job ? "" : working ? `${Math.round(overall.part * 100)}% ` : job.status === "error" ? "⚠ " : issues.length ? `⚠ ${issues.length} ` : "✓ ";
   useEffect(() => { document.title = `${tabTitle}Khmer AI Dubber`; }, [tabTitle]);
+  // a message from the browser when long work ends while you do something else
+  const worked = useRef("");
+  useEffect(() => {
+    if (!job) { worked.current = ""; return; }
+    if (working) { worked.current = job.id; return; }
+    if (worked.current !== job.id) return;
+    worked.current = "";
+    const name = (job.meta?.title || job.title).slice(0, 60);
+    if (job.message !== "Stopped") tell(job.status === "error" ? "⚠ The project stopped" : job.status === "review" ? "✓ The translation is ready to check" : job.exported === job.version ? "✓ The video is exported" : "✓ The Khmer voice is ready", name);
+  }, [job?.id, job?.status, working]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** Ends what the project is doing now; finished work is kept, and the next project in the queue starts. */
   const [stopping, setStopping] = useState(false);
@@ -731,6 +795,9 @@ export default function Studio() {
   const setLine = useCallback((i: number, p: Partial<Segment>) => setSegs((ss) => ss && ss.map((x, k) => (k === i ? { ...x, ...p } : x))), []);
   const setLineText = useCallback((i: number, km: string) => setLine(i, { km }), [setLine]);
   const pickLine = useCallback((i: number, t: number) => { setSelected(i); seek(t); }, [seek]);
+  /** A character's lines by their name: renamed (to another's name: joined), or given one voice. */
+  const changePerson = useCallback((who: string, p: Partial<Segment>) => setSegs((ss) => ss && ss.map((x) => (x.who === who ? { ...x, ...p } : x))), []);
+  const people = useMemo(() => [...new Set(segs?.map((s) => s.who).filter((w): w is string => !!w))], [segs]);
   const hits = useMemo(() => (find && segs ? segs.filter((x) => x.km.includes(find)).length : 0), [find, segs]);
   // clicked in the timeline or on the picture: selected, and its tool opened
   const pickLineInTimeline = useCallback((i: number | null) => {
@@ -763,7 +830,20 @@ export default function Studio() {
         <div className="orig-text">{s.text}</div>
         <label className="f">Khmer</label>
         <textarea className="km" rows={4} value={s.km} onChange={(e) => setLine(i, { km: e.target.value })} />
-        {(voice === "auto" || voice === "like") && s.voice && (
+        <div className="row nowrap line-time">
+          <span className="lbl">From</span><TimeField key={`a${s.id}${s.start}`} value={s.start} onChange={(t) => { if (Math.abs(t - s.start) >= 0.1) setSegs(retimeLine(segs, i, t, s.end)); }} placeholder="0:00" />
+          <span className="lbl">to</span><TimeField key={`b${s.id}${s.end}`} value={s.end} onChange={(t) => { if (Math.abs(t - s.end) >= 0.1) setSegs(retimeLine(segs, i, s.start, t)); }} placeholder="0:00" />
+        </div>
+        <div className="row">
+          <button type="button" className="btn ghost sm" title="The playhead is where the line starts" onClick={() => setSegs(retimeLine(segs, i, playhead.get(), s.end))}>⇤ Starts here</button>
+          <button type="button" className="btn ghost sm" title="The playhead is where the line ends" onClick={() => setSegs(retimeLine(segs, i, s.start, playhead.get()))}>Ends here ⇥</button>
+          <button type="button" className="btn ghost sm" disabled={s.end - s.start < 0.8} title="At the playhead when it is inside the line, else in the middle. Check both texts" onClick={() => setSegs(splitLine(segs, i, playhead.get()))}>✂ Split</button>
+          <button type="button" className="btn ghost sm" disabled={i === segs.length - 1} title="This line and the next become one" onClick={() => setSegs(joinLines(segs, i))}>⛓ Join next</button>
+        </div>
+        <label className="f">Who says it</label>
+        <input type="text" className="km" list="people" value={s.who ?? ""} maxLength={40} placeholder="Name of the character (optional)" onChange={(e) => setLine(i, { who: e.target.value || undefined })} />
+        <datalist id="people">{people.map((w) => <option key={w} value={w} />)}</datalist>
+        {voice === "auto" && s.voice && (
           <div className="seg-btns">
             {(["male", "female"] as Voice[]).map((g) => (
               <button type="button" key={g} className={s.voice === g ? "on" : ""} onClick={() => setLine(i, { voice: g })}>{g === "male" ? "👦 Boy" : "👧 Girl"}</button>
@@ -783,7 +863,7 @@ export default function Studio() {
             <div className="project-card">
               <b>{job.meta?.title || job.title}</b>
               <small>{!job.meta ? doing : editOnly ? `${clock(job.meta.duration)} · ✂ edit only`
-                : `${clock(job.meta.duration)} · ${job.meta.language} · ${job.meta.segments} lines${job.meta.captions ? " · from subtitles" : ""}`}</small>
+                : `${clock(job.meta.duration)} · ${job.meta.language} · ${job.meta.segments} lines${job.meta.captions ? " · from subtitles" : ""}${job.meta.translator ? ` · translated by ${job.meta.translator}` : ""}`}</small>
               <button type="button" className="btn ghost sm" onClick={() => switchTo(null)}>+ New project</button>
             </div>
           ) : (
@@ -811,6 +891,7 @@ export default function Studio() {
               <input ref={fileInput} type="file" accept="video/*,.mkv,.ts" hidden onChange={(e) => e.target.files?.[0] && setFile(e.target.files[0])} />
               {projectMode === "dub" && (
                 <>
+                  {mode !== "batch" && <OwnSubtitles value={own} onChange={setOwn} onError={setErr} />}
                   <label className="f">Original language</label>
                   <select value={sourceLang} onChange={(e) => setSourceLang(e.target.value)}>
                     <option value="auto">Auto detect</option><option value="zh">Chinese 中文</option><option value="en">English</option>
@@ -821,9 +902,10 @@ export default function Studio() {
                   </select>
                   <small className="note">{textFrom === "listen" ? "Subtitles in the video are not looked at."
                     : `Chinese or English subtitles ${canRead ? "in the file or in the picture" : "in the file"} are used when they are complete, also when the speech is in the other language. Without them the speech is recognised.`}</small>
+                  <GeminiKey onState={setGemini} />
                   <label className="f">Recognition quality</label>
                   <select value={quality} onChange={(e) => setQuality(e.target.value)}>
-                    <option value="best">Best (large-v3-turbo)</option><option value="balanced">Balanced (medium)</option><option value="fast">Fast (small)</option>
+                    <option value="best">Best (fast too)</option><option value="balanced">Balanced (medium)</option><option value="fast">Fast (small)</option>
                   </select>
                   {mode !== "batch" && <label className="check"><input type="checkbox" checked={review} onChange={(e) => setReview(e.target.checked)} />
                     <span>Check the translation first<small>Stop before the voices are made</small></span></label>}
@@ -831,7 +913,9 @@ export default function Studio() {
               )}
             </>
           )}
+          <TellMe />
           <h4>Projects</h4>
+          <Storage keep={jobId ?? undefined} projects={history} />
           <div className="projects">
             {history.length === 0 && <span className="note">None yet</span>}
             {history.map((h) => (
@@ -864,19 +948,17 @@ export default function Studio() {
       ) : (
         <div className="pane">
           <div className="voices col">
-            {(["auto", "like", "male", "female"] as const).filter((c) => c !== "like" || canLike || voice === c).map((c) => (
+            {(["auto", "male", "female"] as const).map((c) => (
               <VoiceCard key={c} v={c} on={voice === c} onPick={() => setVoice(c)} rate={rate} />
             ))}
           </div>
-          {voice === "like" && <>
-            <small className="note">The Khmer voice takes the sound and pitch of the actor in each line. Use it only with permission for the voices.</small>
-            <label className="check"><input type="checkbox" checked={mix.laughs} onChange={(e) => setMix({ ...mix, laughs: e.target.checked })} />
-              <span>Keep real laughs and cries<small>The actors&apos; own sounds between the lines (heard after Export)</small></span></label>
-          </>}
           <label className="slider-row"><span>Speaking speed</span>
             <input type="range" min={-30} max={40} step={5} value={rate} onChange={(e) => setRate(+e.target.value)} /><b>{rate > 0 ? "+" : ""}{rate}%</b></label>
           <label className="check"><input type="checkbox" checked={match} onChange={(e) => setMatch(e.target.checked)} />
             <span>Sound like the original speaker<small>Follow each person&apos;s pitch and loudness</small></span></label>
+          {segs && job && <Characters jobId={job.id} segs={segs} auto={voice === "auto"} canFind={canFind} busy={!!working || edited.size > 0 || linesMoved}
+            onFound={(who) => { const at = new Map(onServer.current.map((id, i) => [id, i])); setSegs((ss) => ss && ss.map((s) => { const n = at.get(s.id!); return n === undefined ? s : { ...s, who: who[n] || undefined }; })); }}
+            onChange={changePerson} onGo={(i) => pickLine(i, segs[i].start)} onError={setErr} />}
         </div>
       );
       case "captions": return (
@@ -893,6 +975,10 @@ export default function Studio() {
                     onClick={() => setSegs(segs.map((x) => ({ ...x, km: x.km.split(find).join(replaceWith) })))}>All ({hits})</button>
                 </div>
                 <Glossary segs={segs} onSegs={setSegs} />
+                <ImportKhmer segs={segs} onSegs={setSegs} onError={setErr} srt={job ? `${base}original.srt?download=1` : ""} />
+                <GeminiKey onState={setGemini} />
+                {gemini && job && job.meta?.language !== "km" && <TranslateAll jobId={job.id} disabled={!!working || edited.size > 0 || linesMoved} onError={setErr}
+                  onDone={(km) => { if (openId.current !== job.id) return; const at = new Map(onServer.current.map((id, i) => [id, i])); setSegs((ss) => ss && ss.map((s) => ({ ...s, km: km[at.get(s.id!) ?? -1] || s.km }))); }} />}
               </div>
               <Problems issues={issues} segs={segs} busy={!!working || voicesChanged && job?.status === "done"} selected={selected} translating={translating}
                 onPick={pickLine} onVoice={retryVoice} onVoices={() => makeVoices()} onText={retryText} />

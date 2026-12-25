@@ -6,51 +6,14 @@
 import { fs, fsp, path } from "./rt";
 import { run, tool } from "./tools";
 import { CAPTIONS_DIR } from "./download";
+import { parseSubs, subtitleText, type Cue } from "./srt";
 
-export type Cue = { start: number; end: number; text: string };
-export type Captions = { lines: Cue[]; language: "en" | "zh"; from: string };
+export { parseSubs } from "./srt";
+export type { Cue } from "./srt";
+export type Captions = { lines: Cue[]; language: "en" | "zh" | "km"; from: string };
 
 const TEXT_CODECS = new Set(["subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"]);
 const MIN_CUES = 5; // fewer is a sign or a title card, not the dialogue
-
-/** "00:01:02,345", "01:02.345" or "1:02:03.4" -> seconds. */
-function seconds(t: string): number {
-  const p = t.trim().replace(",", ".").split(":").map(Number);
-  return p.reduce((acc, v) => acc * 60 + v, 0);
-}
-
-/** One line of text without styling, sound tags ([Music], (laughs), ♪) or speaker dashes. */
-function clean(t: string): string {
-  return t
-    .replace(/\{\\[^}]*\}/g, "")        // ASS tags
-    .replace(/<[^>]+>/g, "")            // <i>, <font>, <c.colorE5E5E5>, VTT timestamps
-    .replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
-    .replace(/[\[(（【][^\])）】]*[\])）】]/g, "") // sound tags
-    .replace(/♪/g, "")
-    .replace(/^\s*[-–]\s*/, "")        // "- line" when two people speak in one cue
-    .trim();
-}
-
-/** SRT or WebVTT text -> cues in time order; repeated cues (rolling captions) are merged. */
-export function parseSubs(raw: string): Cue[] {
-  const cues: Cue[] = [];
-  for (const block of raw.replace(/^﻿/, "").replace(/\r/g, "").split(/\n\s*\n/)) {
-    const rows = block.split("\n");
-    const at = rows.findIndex((r) => r.includes("-->"));
-    if (at < 0) continue;
-    const m = rows[at].match(/([\d:.,]+)\s*-->\s*([\d:.,]+)/);
-    if (!m) continue;
-    const start = seconds(m[1]), end = seconds(m[2]);
-    const parts = rows.slice(at + 1).map(clean).filter(Boolean);
-    if (!parts.length || !(end > start)) continue;
-    // Chinese lines join without a space
-    const text = parts.reduce((a, b) => a + (/[　-鿿＀-￯]$/.test(a) ? "" : " ") + b);
-    const prev = cues[cues.length - 1];
-    if (prev && prev.text === text && start - prev.end < 0.5) { prev.end = Math.max(prev.end, end); continue; }
-    cues.push({ start, end, text });
-  }
-  return cues.sort((a, b) => a.start - b.start);
-}
 
 /** Chinese, English or neither, from the text itself (tags on tracks are often missing or wrong). */
 function detect(cues: Cue[]): "en" | "zh" | null {
@@ -126,4 +89,21 @@ export async function findCaptions(file: string, jd: string, sourceLang: string,
   const rank = (f: Found) => (f.language === (sourceLang === "zh" ? "zh" : "en") ? 0 : 1);
   const pick = found.sort((a, b) => rank(a) - rank(b) || b.cues.length - a.cues.length)[0];
   return pick ? { lines: pick.cues, language: pick.language, from: pick.from } : null;
+}
+
+/** The subtitle file you gave with the video (jobs/<id>/own.srt); its lines are used as they are. */
+export const OWN_FILE = "own.srt";
+/** What language a subtitle file is in, for the app: Khmer, Chinese or English; null when it is none of them or has no lines. */
+export function subtitleLanguage(cues: Cue[]): Captions["language"] | null {
+  const letters = cues.map((c) => c.text).join("").replace(/[\s\d\p{P}\p{S}]/gu, "");
+  if ((letters.match(/[ក-៿]/g) ?? []).length > letters.length * 0.3) return "km";
+  return detect(cues);
+}
+export async function ownCaptions(jd: string, trim?: { from: number; to: number }): Promise<Captions | null> {
+  const file = path.join(jd, OWN_FILE);
+  if (!fs.existsSync(file)) return null;
+  const all = parseSubs(subtitleText(await fsp.readFile(file))), language = subtitleLanguage(all);
+  const lines = trim ? shift(all, trim.from, trim.to) : all;
+  if (!language || !lines.length) throw new Error("Your subtitle file has no Khmer, Chinese or English lines for this part of the video");
+  return { lines, language, from: "your subtitle file" };
 }
