@@ -3,7 +3,6 @@
 //   npm run setup                       everything, incl. removing the original voices from the music
 //   npm run setup -- --no-separation    without it (no Python, ~5 GB less): the original voices can only be lowered,
 //                                       and speech recognition takes twice as long
-//   npm run setup -- --no-actors        without the original actors' own voices speaking Khmer (~4 GB less)
 //   npm run setup -- --all              also the medium + small Whisper models
 //   npm run setup -- --no-build         don't build the app at the end
 //   npm run setup -- --clean            reinstall programs and packages from scratch (keeps the downloaded models)
@@ -27,8 +26,6 @@ const models = path.join(root, "models");
 const args = process.argv.slice(2);
 // (--no-clone: its old name, still in .setup-done.json of installs from when the app also cloned voices)
 const wantSeparation = !args.includes("--no-separation") && !args.includes("--no-clone");
-// the actors' own voices need the voices apart from the music, and ~5 GB of memory while they speak
-const wantActors = wantSeparation && !args.includes("--no-actors") && process.platform === "win32" && process.arch === "x64";
 // Without the PC's own Python, pip and model-folder settings (for every program setup runs): Anaconda's
 // PYTHONPATH would mix other versions of the packages in (PYTHONHOME even stops the venv from starting), a
 // PIP_TARGET / PIP_USER / PIP_PREFIX would install outside py/venv, and HF_HUB_CACHE & co. would put the
@@ -39,6 +36,7 @@ for (const k of Object.keys(process.env)) {
   }
 }
 process.env.PYTHONNOUSERSITE = "1";
+// (--no-actors: from when the app copied the actors' own voices; now it changes nothing)
 const known = ["--no-separation", "--no-actors", "--no-clone", "--all", "--no-build", "--clean"];
 for (const a of args) if (!known.includes(a)) console.warn(`  ! Unknown option ${a} (known: ${known.join(" ")})`);
 const win = process.platform === "win32";
@@ -170,7 +168,7 @@ ok(`Node.js ${process.version}`);
 try {
   const s = fs.statfsSync(root);
   const freeGb = (s.bavail * s.bsize) / 1e9;
-  const needGb = wantActors ? 16 : wantSeparation ? 9 : 3;
+  const needGb = wantSeparation ? 9 : 3;
   const drive = path.parse(root).root;
   if (freeGb < needGb) console.warn(`  ! Only ${freeGb.toFixed(1)} GB free on ${drive} - about ${needGb} GB is needed`);
   else ok(`${freeGb.toFixed(0)} GB free on ${drive} (everything is installed inside ${root})`);
@@ -662,6 +660,40 @@ if (wantSeparation) {
       else if (got) console.warn("  ! Fast speech recognition does not run on this PC: whisper.cpp is used, which is slower");
     }
   }
+  // Reads subtitles that are part of the picture (scripts/read.py): PaddleOCR's PP-OCRv6 (Apache-2.0), as packed by RapidOCR.
+  if (!sepBroken) {
+    const WHEEL = "https://files.pythonhosted.org/packages/95/6b/9867b4316ef83931a631470c9a79145a4f1206866085363b012b7bf58c75/rapidocr-3.10.1-py3-none-any.whl";
+    const FILES = [ // name in the package, name here, sha256
+      ["PP-OCRv6_rec_small.onnx", "rec.onnx", "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884"],
+      ["PP-OCRv6_det_small.onnx", "det.onnx", "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f"],
+    ];
+    const dir = path.join(models, "read"), ready = path.join(dir, ".ready"), mark = JSON.stringify(FILES.map((f) => f[2]));
+    const whole = () => FILES.every(([, name, want]) => {
+      const f = path.join(dir, name);
+      return fs.existsSync(f) && createHash("sha256").update(fs.readFileSync(f)).digest("hex") === want;
+    });
+    const works = () => whole() && tryRun(venvPy, [path.join(root, "scripts", "read.py"), "check", "-", "-"]) === "ok";
+    if (fs.existsSync(ready) && fs.readFileSync(ready, "utf8") === mark && works()) ok("subtitle reader already installed");
+    else {
+      fs.rmSync(ready, { force: true });
+      const zip = path.join(dir, "reader.zip"), out = path.join(dir, "unpacked");
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+        if (!whole()) {
+          await download(WHEEL, zip, "subtitle reader (27 MB)");
+          unzip(zip, out);
+          for (const [from, name] of FILES) fs.copyFileSync(path.join(out, "rapidocr", "models", from), path.join(dir, name));
+          if (!whole()) throw new Error("the download is damaged");
+        }
+        if (works()) { fs.writeFileSync(ready, mark); ok("subtitle reader"); }
+        else console.warn("  ! The subtitle reader does not run on this PC: videos with subtitles in the picture are listened to instead");
+      } catch (e) {
+        incomplete = true; // tried again at the next start
+        console.warn(`  ! The subtitle reader could not be installed (${e.message ?? e}): speech is listened to instead`);
+      }
+      for (const p of [zip, out]) fs.rmSync(p, { recursive: true, force: true });
+    }
+  }
   // Khmer voices that sound like the actors, quickly, and who speaks (scripts/like.py): OpenVoice V2's converter (MIT),
   // made into two small models here, and CAMPPlus voice prints (Apache-2.0).
   const lk = path.join(models, "like"), lkReady = path.join(lk, ".ready");
@@ -697,63 +729,6 @@ if (wantSeparation) {
       else if (got) console.warn("  ! The voices similar to the actors do not run on this PC: the normal AI voices are used");
     }
   } else fs.rmSync(lkReady, { force: true });
-  // The actors' own voices speaking Khmer (scripts/speak.py): VoxCPM2 in llama.cpp and a Khmer recogniser that checks the
-  // words (it runs on the fast speech recognition's packages).
-  const sp = path.join(models, "speak"), engine = path.join(bin, "speak"), spReady = path.join(sp, ".ready");
-  if (!sepBroken && wantActors && os.totalmem() < 11e9) {
-    console.warn("  ! The original actors' voices are left out: they need a PC with 12 GB of memory or more");
-    fs.rmSync(spReady, { force: true });
-  } else if (!sepBroken && wantActors) {
-    const BUILD = "b13683", ZIP_SUM = "ccda6033fdd95d62093ff3239e4ffc5edaf4eb08691e7457c2bc840f85c8e545";
-    const hf = (repo, rev) => `https://huggingface.co/${repo}/resolve/${rev}`;
-    const vox = hf("ggml-org/VoxCPM2-GGUF", "7ea3060b0878d56dc14325b24daadd18de7a943c");
-    const check = hf("PhanithLIM/whisper-small-khmer-ct2", "bb7671042f2128118d3aea8493f3a05af822af93");
-    const FILES = [ // address, name here, sha256
-      [`${vox}/VoxCPM2-Q8_0.gguf`, "voice.gguf", "b09cd3afab454f23922632fd474aa0d5d667e128e8bf36e81e77ec7e71fac64b"],
-      [`${vox}/mmproj-VoxCPM2-BF16.gguf`, "codec.gguf", "2d0be367461d11e12a8544487491936a8f1d61d70d5313bb25dd50a4693be2ee"],
-      [`${check}/config.json`, "check/config.json", "707bcfea9f540464f702957e4c974a262cd378df563f25c96da0778e3b9f7b84"],
-      [`${check}/model.bin`, "check/model.bin", "c35e5bfe69018995f53206cb393dc083e1d20d62d3fec3810271beebe2fdf61c"],
-      [`${check}/vocabulary.json`, "check/vocabulary.json", "5ad28279db5e546349708b9a74736e2c018737ac5a600f1048f1f26c99b85b47"],
-      [`${hf("openai/whisper-small", "973afd24965f72e36ca33b3055d56a652f456b4d")}/tokenizer.json`, "check/tokenizer.json", "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566"],
-    ];
-    const mark = JSON.stringify([BUILD, FILES.map((f) => f[2])]);
-    const works = () => tryRun(venvPy, [path.join(root, "scripts", "speak.py"), "check", "-", "-"]) === "ok";
-    if (fs.existsSync(spReady) && fs.readFileSync(spReady, "utf8") === mark && works()) ok("the original actors' voices already installed");
-    else {
-      fs.rmSync(spReady, { force: true }); // the app offers them once all of it is there
-      let got = false;
-      try {
-        console.log("  The original actors' voices (~3.9 GB, takes a while the first time; leave out with --no-actors)...");
-        const sum = async (f) => { const h = createHash("sha256"); await pipeline(fs.createReadStream(f), h); return h.digest("hex"); };
-        fs.mkdirSync(path.join(sp, "check"), { recursive: true });
-        for (const [url, name, want] of FILES) {
-          const f = path.join(sp, name);
-          if (fs.existsSync(f) && await sum(f) !== want) fs.rmSync(f, { force: true }); // damaged, or another version
-          await download(url, f, `actors' voices: ${path.basename(name)}`);
-          if (await sum(f) !== want) { fs.rmSync(f, { force: true }); throw new Error(`${name} arrived damaged`); }
-        }
-        const zip = path.join(bin, "speak.zip"), out = path.join(bin, "speak-tmp");
-        fs.rmSync(zip, { force: true });
-        await download(`https://github.com/ggml-org/llama.cpp/releases/download/${BUILD}/llama-${BUILD}-bin-win-cpu-x64.zip`, zip, `llama.cpp ${BUILD}`);
-        try {
-          if (await sum(zip) !== ZIP_SUM) throw new Error("llama.cpp arrived damaged");
-          fs.rmSync(out, { recursive: true, force: true });
-          unzip(zip, out);
-          fs.rmSync(engine, { recursive: true, force: true });
-          fs.mkdirSync(engine);
-          for (const n of fs.readdirSync(out)) { // of ~50 programs only the one used, and what it loads
-            if (/^(llama-server\.exe|(llama|llama-common|llama-server-impl|mtmd|libomp|ggml|ggml-base|ggml-cpu-\w+)\.dll|LICENSE.*)$/i.test(n)) fs.renameSync(path.join(out, n), path.join(engine, n));
-          }
-        } finally { for (const p of [zip, out]) fs.rmSync(p, { recursive: true, force: true }); }
-        got = true;
-      } catch (e) {
-        incomplete = true; // tried again at the next start
-        console.warn(`  ! The original actors' voices could not be installed (${e.message ?? e}): the AI voices are used`);
-      }
-      if (got && works()) { fs.writeFileSync(spReady, mark); ok("the original actors' voices"); }
-      else if (got) console.warn("  ! The original actors' voices do not run on this PC: the AI voices are used");
-    }
-  } else fs.rmSync(spReady, { force: true });
   if (!sepBroken) try {
     console.log("  Separation models (MDX-Net Kim Vocal 2, Demucs)...");
     sh(venvPy, [path.join(root, "scripts", "separate.py"), "download", "-", "-"]);
@@ -816,10 +791,10 @@ function keepOnly(dir, keep, why) {
 // programs: one copy of each (not while the app runs: yt-dlp may be updating itself in there)
 if (!appRunning) {
   keepOnly(bin, ["ffmpeg", "ffprobe", "yt-dlp", "deno", "aria2c"].map((n) => path.basename(inBin(n)))
-    .concat(["whisper", "node", ".yt-dlp-checked", ...(wantActors ? ["speak"] : [])]), "not used by the app");
+    .concat(["whisper", "node", ".yt-dlp-checked"]), "not used by the app");
 }
 // speech models: the three sizes the app offers and the VAD model; any other ggml file is another version
-keepOnly(models, [...Object.values(MODELS), ...(fs.existsSync(path.join(models, MODELS.best)) ? [] : [OLD_BEST]), "ggml-silero-v5.1.2.bin", "hf", "mdx", "torch", "listen", ...(wantSeparation ? ["like"] : []), ...(wantActors ? ["speak"] : [])], "not used by the app");
+keepOnly(models, [...Object.values(MODELS), ...(fs.existsSync(path.join(models, MODELS.best)) ? [] : [OLD_BEST]), "ggml-silero-v5.1.2.bin", "hf", "mdx", "torch", "listen", ...(wantSeparation ? ["like", "read"] : [])], "not used by the app");
 keepOnly(path.join(models, "mdx"), ["Kim_Vocal_2.onnx", "cache"], "not used by the app");
 keepOnly(path.join(root, "py"), ["python", "venv", "tmp", "cache", "opencl", "listen"], "not used by the app"); // (src/: voice cloning's code)
 

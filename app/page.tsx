@@ -6,7 +6,7 @@
  */
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  api, ApiError, clock, DEFAULT_EDIT, DEFAULT_MIX, fullEdit, fullMix, makePlayhead, parseTime, uploadFile, usePlayhead, type EditOpts,
+  api, ApiError, clock, DEFAULT_EDIT, DEFAULT_MIX, fullEdit, fullMix, newMix, makePlayhead, parseTime, uploadFile, usePlayhead, type EditOpts,
   type Job, type Mix, type Playhead, type Segment, type Voice, type VoiceChoice,
 } from "./editor/common";
 import {
@@ -45,11 +45,10 @@ const DOWNLOADS: [string, string, string][] = [
 const CARDS: Record<VoiceChoice, [string, string, string, string]> = {
   auto: ["auto", "🎭", "Auto", "Boy or girl, like each speaker"],
   like: ["auto", "✨", "Similar to actor", "Fast: a Khmer voice coloured like each actor"],
-  actor: ["auto", "🎬", "Original actors", "Their own voice and feeling – slow"],
   male: ["boy", "👦", "Boy", "Piseth"],
   female: ["girl", "👧", "Girl", "Sreymom"],
 };
-const KM_LABEL: Record<VoiceChoice, string> = { auto: "ស្វ័យប្រវត្តិ", like: "ស្រដៀងតួអង្គ", actor: "សំឡេងដើម", male: "ប្រុស", female: "ស្រី" };
+const KM_LABEL: Record<VoiceChoice, string> = { auto: "ស្វ័យប្រវត្តិ", like: "ស្រដៀងតួអង្គ", male: "ប្រុស", female: "ស្រី" };
 const PREFS = "khmerDubPrefs", LAYOUT = "khmerDubLayout";
 
 /** Sizes of the resizable parts (pixels): left panel, right panel, timeline. */
@@ -79,32 +78,6 @@ function VoiceCard({ v, on, onPick, rate }: { v: VoiceChoice; on: boolean; onPic
   );
 }
 
-const ACTOR_WORK = 6; // seconds of work per second of original speech (measured on a 12-core PC, on its processor)
-/** About how long copying the actors' voices takes for these lines. */
-const actorTime = (segs: Segment[]) => {
-  const min = Math.max(1, Math.round((segs.reduce((n, s) => n + (s.km.trim() ? s.end - s.start : 0), 0) * ACTOR_WORK) / 60));
-  return min < 60 ? `${min} minute${min > 1 ? "s" : ""}` : `${Math.floor(min / 60)} h ${min % 60} min`;
-};
-
-/**
- * The lines with the strongest feeling, as far as sound tells it: louder than usual, or said much higher or lower than
- * people of that voice usually do. Together about a fifth of the speech.
- */
-const strongest = (segs: Segment[]): Set<number> => {
-  const mid = (v: number[]) => [...v].sort((a, b) => a - b)[v.length >> 1] ?? 0;
-  const db = mid(segs.map((s) => s.db ?? -99).filter((d) => d > -60));
-  const f0 = (g?: Voice) => mid(segs.filter((s) => s.voice === g && s.f0).map((s) => s.f0!));
-  const usual = { male: f0("male"), female: f0("female") };
-  const scored = segs.map((s, i) => {
-    const high = s.f0 && s.voice && usual[s.voice] ? Math.abs(Math.log2(s.f0 / usual[s.voice])) : 0;
-    return { i, sec: s.end - s.start, score: Math.max(0, (s.db ?? -99) - db) / 6 + high * 2 };
-  }).filter((x) => segs[x.i].km.trim() && x.sec >= 0.8).sort((a, b) => b.score - a.score);
-  let left = segs.reduce((n, s) => n + s.end - s.start, 0) / 5;
-  const out = new Set<number>();
-  for (const x of scored) if (x.sec <= left) { out.add(x.i); left -= x.sec; }
-  return out;
-};
-
 /** Plays a short sample; one that can't be played (not made yet, server gone) is simply not heard. */
 const playSample = (url: string) => { new Audio(url).play().catch(() => {}); };
 
@@ -126,7 +99,7 @@ const CapRow = memo(function CapRow({ s, i, top, on, hit, edited, bad, onPick, o
 }) {
   return (
     <div data-i={i} className={`cap ${on ? "on" : ""} ${hit ? "hit" : ""} ${bad ? "bad" : ""}`} title={bad} style={{ top }} onClick={() => onPick(i, s.start)}>
-      <span className="cap-t">{clock(s.start)}{s.actor && " 🎬"}{edited && <i className="dot" />}</span>
+      <span className="cap-t">{clock(s.start)}{edited && <i className="dot" />}</span>
       <textarea className="km" rows={1} value={s.km} onChange={(e) => onText(i, e.target.value)} onFocus={() => onPick(i, s.start)} />
     </div>
   );
@@ -225,7 +198,6 @@ export default function Studio() {
   const [pollKey, setPollKey] = useState(0);
   const [history, setHistory] = useState<Job[]>([]);
   const [canLike, setCanLike] = useState(false); // ... or in AI voices changed to be like theirs
-  const [canCopy, setCanCopy] = useState(false); // the Khmer can be said in the actors' own voices
   const [canSplit, setCanSplit] = useState(false); // the original voices can be removed (not only lowered)
 
   // new project: the video to dub (or only to edit), from a file, a link or many at once
@@ -235,6 +207,8 @@ export default function Studio() {
   const [fileUrl, setFileUrl] = useState<string | null>(null);
   const [url, setUrl] = useState("");
   const [sourceLang, setSourceLang] = useState("auto");
+  const [textFrom, setTextFrom] = useState("auto");
+  const [canRead, setCanRead] = useState(false);
   const [quality, setQuality] = useState("best");
   const [review, setReview] = useState(true);
   const [trim, setTrim] = useState({ from: 0, to: 0 });
@@ -313,6 +287,7 @@ export default function Studio() {
   const openJob = useCallback((id: string | null) => {
     setJobId(id); setJob(null); setSegs(null); setBaseSegs(null); setSelected(null); setSelectedPart(null);
     setEdit(DEFAULT_EDIT); setMarks({ in: null, out: null }); setSelectedCut(null); setSelectedSticker(null);
+    if (!id) { setMix(newMix); setBgMode("duck"); }
     setView("edit"); setOffline(false); playhead.set(0); setPollKey((k) => k + 1); setErr("");
     try { id ? localStorage.setItem("khmerDubJob", id) : localStorage.removeItem("khmerDubJob"); } catch {}
   }, [playhead]);
@@ -321,11 +296,10 @@ export default function Studio() {
     setLook(savedLook());
     try {
       const p = JSON.parse(localStorage.getItem(PREFS) || "null");
-      if (p) { setMix(fullMix(p.mix)); setBgMode(p.bgMode === "none" ? "none" : "duck"); setRate(p.rate ?? 0); setMatch(p.match !== false); }
+      if (p) { setMix(newMix(p.mix)); setRate(p.rate ?? 0); setMatch(p.match !== false); }
     } catch {}
-    api<{ separate: boolean; like: boolean; actors: boolean }>("/api/capabilities").then((c) => {
-      setCanSplit(c.separate); setCanCopy(c.actors); setCanLike(c.like);
-      if (c.like && !openId.current) setVoice((v) => (v === "auto" ? "like" : v)); // the usual choice for a new project
+    api<{ separate: boolean; like: boolean; read: boolean }>("/api/capabilities").then((c) => {
+      setCanSplit(c.separate); setCanLike(c.like); setCanRead(c.read);
     }).catch(() => {});
     loadHistory();
     // a project opened by its link, optionally at a tool and a moment: ?job=<id>&tab=filters&t=30
@@ -340,8 +314,8 @@ export default function Studio() {
   useEffect(() => { if (!jobId) rememberLook(look); }, [look, jobId]);
   useEffect(() => {
     if (jobId) return;
-    try { localStorage.setItem(PREFS, JSON.stringify({ mix, bgMode, rate, match })); } catch {}
-  }, [mix, bgMode, rate, match, jobId]);
+    try { localStorage.setItem(PREFS, JSON.stringify({ mix, rate, match })); } catch {}
+  }, [mix, rate, match, jobId]);
 
   useEffect(() => {
     if (!file) { setFileUrl(null); return; }
@@ -401,8 +375,8 @@ export default function Studio() {
       setSegs((local) => {
         if (first || !local || !before || local.length !== saved.length) return saved;
         // a line changed since it was sent keeps your change; the others take what was saved
-        const differs = (a: Segment, b: Segment) => a.km !== b.km || a.voice !== b.voice || !a.actor !== !b.actor;
-        return saved.map((x, i) => (differs(local[i], before[i]) ? { ...x, km: local[i].km, voice: local[i].voice, actor: local[i].actor } : x));
+        const differs = (a: Segment, b: Segment) => a.km !== b.km || a.voice !== b.voice;
+        return saved.map((x, i) => (differs(local[i], before[i]) ? { ...x, km: local[i].km, voice: local[i].voice } : x));
       });
     }).catch(() => {});
   }, [jobVersion]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -412,7 +386,7 @@ export default function Studio() {
     const out = new Set<number>();
     segs?.forEach((s, i) => {
       const b = baseSegs?.[i];
-      if (b && (b.km !== s.km || b.voice !== s.voice || !b.actor !== !s.actor)) out.add(i);
+      if (b && (b.km !== s.km || b.voice !== s.voice)) out.add(i);
     });
     return out;
   }, [segs, baseSegs]);
@@ -445,7 +419,7 @@ export default function Studio() {
 
   /** Settings of a new project, as sent with it (also for each project of a batch). */
   const newParams = (withTrim = true): Record<string, string> => ({
-    sourceLang, quality, voice, match: String(match), rate: String(rate), bgMode, review: String(review), mode: projectMode,
+    sourceLang, textFrom, quality, voice, match: String(match), rate: String(rate), bgMode, review: String(review), mode: projectMode,
     burn: String(look.burn), sub: JSON.stringify(look.sub), logo: JSON.stringify(look.logo), out: JSON.stringify(look.out),
     fx: JSON.stringify(look.fx),
     // only edited: the video's own sound at full level (nothing to remove for a Khmer voice)
@@ -475,13 +449,6 @@ export default function Studio() {
     } catch (e) { setErr((e as Error).message); } finally { setBusy(false); setUploadPct(null); }
   }
 
-  /** A finished project starts on a new voice by itself: the slow one is asked about first. */
-  function pickVoice(v: VoiceChoice) {
-    if (v === "actor" && voice !== "actor" && job?.status === "done" && job.opts.voice !== "actor" && segs?.length
-      && !confirm(`Copying the actors' voices takes about ${actorTime(segs)} for this video. Start now?`)) return;
-    setVoice(v);
-  }
-
   /** Make the Khmer voices (only lines that changed are made again) and the layers for the preview. */
   const acting = useRef(false); // a request to start work is on its way: a second click does nothing
   async function makeVoices(auto = false) {
@@ -490,7 +457,7 @@ export default function Studio() {
     setErr("");
     if (!auto) videoRef.current?.pause(); // made by itself: the video keeps playing
     const body: Record<string, unknown> = settingsBody();
-    if (segs) body.segments = segs.map((s, i) => ({ i, km: s.km, voice: s.voice, actor: !!s.actor }));
+    if (segs) body.segments = segs.map((s, i) => ({ i, km: s.km, voice: s.voice }));
     sentSegs.current = segs;
     try {
       await api(`/api/jobs/${jobId}/dub`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -596,6 +563,22 @@ export default function Studio() {
   const errorTitle = job?.message === "Stopped" ? "Stopped" : stageName && job?.stage !== "done" ? `“${stageName}” failed` : "Something went wrong";
   const advice = job?.status === "error" && job.error ? adviceFor(job.error) : null;
 
+  // how far the whole work is: every step takes its usual share (measured on a 99-minute film), so the bar never goes back
+  const overall = (() => {
+    if (!job) return { part: 0, step: "", steps: [] as string[] };
+    const first: [string, number][] = [["download", job.opts.url ? 25 : 0], ["extract", 4], ["transcribe", editOnly ? 0 : 80], ["analyze", editOnly ? 0 : 3], ["translate", editOnly ? 0 : 5]];
+    const voices: [string, number][] = [["tts", 50], ["mix", 50]], straight = !job.opts.review || job.opts.autoExport;
+    const steps = (job.action === "export" ? [["mix", 15], ["mux", 85]] as [string, number][] : job.action === "voices" && (job.version || !straight) ? voices
+      : straight ? [...first, ["tts", 6], ["mix", 6]] as [string, number][] : first).filter(([, w]) => w > 0);
+    const at = steps.findIndex(([k]) => k === job.stage);
+    const names = steps.map(([k]) => k);
+    if (at < 0) return { part: job.progress, step: "", steps: names }; // waiting, or a step of its own
+    const sum = (n: number) => steps.slice(0, n).reduce((s, [, w]) => s + w, 0);
+    return { part: (sum(at) + steps[at][1] * Math.min(1, job.progress)) / sum(steps.length), step: `Step ${at + 1} of ${steps.length}`, steps: names };
+  })();
+  // what it does now, without the step's own percentage: beside the one of the whole work it only confused
+  const doing = (job?.message ?? "").replace(/\s*\d+%/, "");
+
   // the time left of a long step, from how fast it went so far (measured again for every step)
   const pace = useRef({ key: "", at: 0, from: 0 });
   const timeLeft = (() => {
@@ -608,7 +591,7 @@ export default function Studio() {
     return s < 60 ? "less than a minute left in this step" : `about ${Math.round(s / 60)} min left in this step`;
   })();
   // the browser tab tells how far it is, so you can work elsewhere meanwhile
-  const tabTitle = !job ? "" : working ? `${Math.round(job.progress * 100)}% ` : job.status === "error" ? "⚠ " : issues.length ? `⚠ ${issues.length} ` : "✓ ";
+  const tabTitle = !job ? "" : working ? `${Math.round(overall.part * 100)}% ` : job.status === "error" ? "⚠ " : issues.length ? `⚠ ${issues.length} ` : "✓ ";
   useEffect(() => { document.title = `${tabTitle}Khmer AI Dubber`; }, [tabTitle]);
 
   /** Ends what the project is doing now; finished work is kept, and the next project in the queue starts. */
@@ -777,11 +760,7 @@ export default function Studio() {
         <div className="orig-text">{s.text}</div>
         <label className="f">Khmer</label>
         <textarea className="km" rows={4} value={s.km} onChange={(e) => setLine(i, { km: e.target.value })} />
-        {canCopy && voice !== "actor" && (
-          <label className="check"><input type="checkbox" checked={!!s.actor} onChange={(e) => setLine(i, { actor: e.target.checked || undefined })} />
-            <span>🎬 In the actor&apos;s own voice<small>With the feeling of this line; takes about {actorTime([s])}</small></span></label>
-        )}
-        {(voice === "auto" || voice === "like") && s.voice && !s.actor && (
+        {(voice === "auto" || voice === "like") && s.voice && (
           <div className="seg-btns">
             {(["male", "female"] as Voice[]).map((g) => (
               <button type="button" key={g} className={s.voice === g ? "on" : ""} onClick={() => setLine(i, { voice: g })}>{g === "male" ? "👦 Boy" : "👧 Girl"}</button>
@@ -800,7 +779,7 @@ export default function Studio() {
           {job ? (
             <div className="project-card">
               <b>{job.meta?.title || job.title}</b>
-              <small>{!job.meta ? job.message : editOnly ? `${clock(job.meta.duration)} · ✂ edit only`
+              <small>{!job.meta ? doing : editOnly ? `${clock(job.meta.duration)} · ✂ edit only`
                 : `${clock(job.meta.duration)} · ${job.meta.language} · ${job.meta.segments} lines${job.meta.captions ? " · from subtitles" : ""}`}</small>
               <button type="button" className="btn ghost sm" onClick={() => switchTo(null)}>+ New project</button>
             </div>
@@ -833,6 +812,12 @@ export default function Studio() {
                   <select value={sourceLang} onChange={(e) => setSourceLang(e.target.value)}>
                     <option value="auto">Auto detect</option><option value="zh">Chinese 中文</option><option value="en">English</option>
                   </select>
+                  <label className="f">Get the words from</label>
+                  <select value={textFrom} onChange={(e) => setTextFrom(e.target.value)}>
+                    <option value="auto">Subtitles if the video has them (fast)</option><option value="listen">Always the speech</option>
+                  </select>
+                  <small className="note">{textFrom === "listen" ? "Subtitles in the video are not looked at."
+                    : `Chinese or English subtitles ${canRead ? "in the file or in the picture" : "in the file"} are used when they are complete. Without them the speech is recognised.`}</small>
                   <label className="f">Recognition quality</label>
                   <select value={quality} onChange={(e) => setQuality(e.target.value)}>
                     <option value="best">Best (large-v3-turbo)</option><option value="balanced">Balanced (medium)</option><option value="fast">Fast (small)</option>
@@ -876,44 +861,17 @@ export default function Studio() {
       ) : (
         <div className="pane">
           <div className="voices col">
-            {(["like", "auto", "actor", "male", "female"] as const).filter((c) => (c === "actor" ? canCopy : c === "like" ? canLike : true) || voice === c).map((c) => (
-              <VoiceCard key={c} v={c} on={voice === c} onPick={() => pickVoice(c)} rate={rate} />
+            {(["auto", "like", "male", "female"] as const).filter((c) => c !== "like" || canLike || voice === c).map((c) => (
+              <VoiceCard key={c} v={c} on={voice === c} onPick={() => setVoice(c)} rate={rate} />
             ))}
           </div>
           {voice === "like" && <>
-            <small className="note">The Khmer voice takes the sound and pitch of the actor in each line. Quick, and roughly half as close as 🎬 Original
-              actors. Use it only with permission for the voices.</small>
-            {!segs?.some((s) => s.actor) && <label className="check"><input type="checkbox" checked={mix.laughs} onChange={(e) => setMix({ ...mix, laughs: e.target.checked })} />
-              <span>Keep real laughs and cries<small>The actors&apos; own sounds between the lines (heard after Export)</small></span></label>}
-          </>}
-          {voice === "actor" ? <>
-            <small className="note">Each Khmer line copies the voice and the feeling of the actor in that same line. It takes about {ACTOR_WORK} seconds
-              of work for each second of speech{segs?.length ? <> – for this video <b>about {actorTime(segs)}</b></> : ""}. You can stop at any time: finished lines are
-              kept. Use it only with permission for the voices.</small>
+            <small className="note">The Khmer voice takes the sound and pitch of the actor in each line. Use it only with permission for the voices.</small>
             <label className="check"><input type="checkbox" checked={mix.laughs} onChange={(e) => setMix({ ...mix, laughs: e.target.checked })} />
               <span>Keep real laughs and cries<small>The actors&apos; own sounds between the lines (heard after Export)</small></span></label>
-          </> : canCopy && segs?.length ? (() => {
-            const marked = segs.filter((s) => s.actor);
-            return <div className="pane-group">
-              <h4>🎬 Actors&apos; own voice for important lines</h4>
-              <small className="note">Mark the lines with strong feeling: they copy the actor, all others get the fast voice above. Click a line and tick
-                🎬, or let the app find the strongest (loud, or unusually high) and correct it.</small>
-              <div className="row">
-                <button type="button" className="btn ghost sm" onClick={() => {
-                  const pick = strongest(segs), next = segs.map((s, i) => ({ ...s, actor: s.actor || pick.has(i) || undefined }));
-                  if (confirm(`Mark ${pick.size} strong lines 🎬? Their voices take about ${actorTime(next.filter((s) => s.actor))}.`)) setSegs(next);
-                }}>🎬 Mark the strongest lines</button>
-                <button type="button" className="btn ghost sm" disabled={!marked.length} onClick={() => setSegs(segs.map((s) => ({ ...s, actor: undefined })))}>Unmark all</button>
-              </div>
-              {marked.length > 0 && <>
-                <small className="note"><b>{marked.length} of {segs.length} lines marked</b> – about {actorTime(marked)}. Use it only with permission for the voices.</small>
-                <label className="check"><input type="checkbox" checked={mix.laughs} onChange={(e) => setMix({ ...mix, laughs: e.target.checked })} />
-                  <span>Keep real laughs and cries<small>The actors&apos; own sounds between the lines (heard after Export)</small></span></label>
-              </>}
-            </div>;
-          })() : null}
+          </>}
           <label className="slider-row"><span>Speaking speed</span>
-            <input type="range" min={-30} max={40} step={5} value={rate} disabled={voice === "actor"} title={voice === "actor" ? "The actors' voices speak at the actors' own speed" : undefined} onChange={(e) => setRate(+e.target.value)} /><b>{rate > 0 ? "+" : ""}{rate}%</b></label>
+            <input type="range" min={-30} max={40} step={5} value={rate} onChange={(e) => setRate(+e.target.value)} /><b>{rate > 0 ? "+" : ""}{rate}%</b></label>
           <label className="check"><input type="checkbox" checked={match} onChange={(e) => setMatch(e.target.checked)} />
             <span>Sound like the original speaker<small>Follow each person&apos;s pitch and loudness</small></span></label>
         </div>
@@ -958,7 +916,7 @@ export default function Studio() {
         <div className="pane">
           <h4>Progress</h4>
           <div className="steps">
-            {STEPS.filter(([k]) => (k !== "download" || job.opts.url) && (!editOnly || ["download", "extract", "mux", "done"].includes(k))).map(([k, label]) => {
+            {STEPS.filter(([k]) => k === "done" || overall.steps.includes(k) || k === job.stage).map(([k, label]) => {
               const i = STEPS.findIndex((x) => x[0] === k), cur = STEPS.findIndex((x) => x[0] === job.stage);
               return <span key={k} className={job.status === "done" || i < cur ? "done" : i === cur ? (job.status === "error" ? "bad" : "cur") : ""}>{label}</span>;
             })}
@@ -1035,7 +993,7 @@ export default function Studio() {
   let primary: React.ReactNode;
   if (!job) primary = mode === "batch" ? <span className="note">Start the batch on the left</span>
     : <button type="button" className="btn" disabled={busy} onClick={start}>{uploadPct !== null ? `Uploading ${uploadPct}%` : projectMode === "edit" ? "▶ Open in the editor" : "▶ Start dubbing"}</button>;
-  else if (working) primary = <>{stopButton}<button type="button" className="btn" disabled>{Math.round(job.progress * 100)}% · {job.message.slice(0, 38)}</button></>;
+  else if (working) primary = <>{stopButton}<button type="button" className="btn" disabled>{Math.round(overall.part * 100)}% · {doing.slice(0, 38)}</button></>;
   else if (job.status === "review") primary = <button type="button" className="btn" onClick={() => makeVoices()}>🗣 Generate Khmer voice</button>;
   else if (job.status === "error") primary = <>{deleteButton}<button type="button" className="btn" onClick={tryAgain} title="Continues where it stopped: finished work is kept">{againLabel}</button></>;
   else primary = (
@@ -1059,9 +1017,9 @@ export default function Studio() {
       {job.status === "error" ? <><b>{errorTitle}</b>{advice && <div className="advice">{advice}</div>}<div className="err">{job.error}</div>
         <div className="stage-actions"><button type="button" className="btn" onClick={tryAgain}>{againLabel}</button>{deleteButton}</div>
         <small className="note">Continues where it stopped – finished work is kept.</small></> : <>
-        <b>{job.message || "Working…"}</b>
-        <div className="bar"><i style={{ width: `${job.progress * 100}%` }} /></div>
-        <small className="note">{timeLeft ? `${timeLeft[0].toUpperCase()}${timeLeft.slice(1)}. ` : ""}The video appears here as soon as it is ready.</small>
+        <b>{doing || "Working…"}</b>
+        <div className="bar" role="progressbar" aria-valuenow={Math.round(overall.part * 100)} aria-valuemin={0} aria-valuemax={100}><i style={{ width: `${overall.part * 100}%` }} /></div>
+        <small className="note"><b>{Math.round(overall.part * 100)}%</b>{overall.step && ` · ${overall.step}`}. {timeLeft ? `${timeLeft[0].toUpperCase()}${timeLeft.slice(1)}. ` : ""}The video appears here as soon as it is ready.</small>
         <div className="stage-actions">{stopButton}{deleteButton}</div></>}
     </div>
   ) : mode === "file" ? (
@@ -1079,7 +1037,7 @@ export default function Studio() {
       <header className="topbar">
         <div className="brand"><span className="logo km">ក</span> Khmer AI Dubber</div>
         <div className="project-name">{job ? job.meta?.title || job.title : file?.name || "New project"}
-          {working && <span className="mini-bar"><i style={{ width: `${(job?.progress ?? 0) * 100}%` }} /></span>}
+          {working && <span className="mini-bar"><i style={{ width: `${overall.part * 100}%` }} /></span>}
           {pendingExport && <small className="note"> · export follows</small>}
         </div>
         <div className="actions">

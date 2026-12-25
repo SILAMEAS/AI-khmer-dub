@@ -44,6 +44,7 @@ export async function POST(req: Request) {
   const opts: Opts = {
     url: isJson ? extractUrl(String(p.url || "")) ?? "" : "", // the link out of a pasted share text
     sourceLang: (["zh", "en"].includes(p.sourceLang) ? p.sourceLang : "auto") as Opts["sourceLang"],
+    textFrom: p.textFrom === "listen" ? "listen" : "auto",
     quality: p.quality || "best",
     voice,
     match: String(p.match) !== "false",

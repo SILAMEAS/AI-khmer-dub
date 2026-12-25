@@ -189,7 +189,7 @@ body:has(.studio) { overflow: hidden; background: #0d0d10; }
 .mini-bar { display: inline-block; width: 120px; height: 4px; background: var(--line); border-radius: 3px; margin-left: 10px; vertical-align: middle; overflow: hidden; }
 .mini-bar i, .stage-msg .bar i { display: block; height: 100%; background: var(--accent); transition: width .4s; }
 
-.rail { grid-area: rail; display: flex; flex-direction: column; gap: 2px; padding: 8px 4px; background: var(--panel); border-right: 1px solid var(--line); overflow-y: auto; }
+.rail { grid-area: rail; display: flex; flex-direction: column; gap: 2px; padding: 8px 4px; background: var(--panel); border-right: 1px solid var(--line); overflow: hidden auto; scrollbar-width: none; }
 .rail button { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 5px 0; border: 0; border-radius: 8px; background: none; color: var(--muted); font: inherit; font-size: 11px; cursor: pointer; }
 .rail button span { font-size: 16px; line-height: 1; font-weight: 700; }
 .rail button:hover { color: var(--ink); background: var(--raised); }
@@ -367,7 +367,7 @@ body:has(.studio) { overflow: hidden; background: #0d0d10; }
 @media (max-width: 760px) {
   body:has(.studio) { overflow: auto; }
   .studio { position: static; display: flex; flex-direction: column; min-height: 100vh; }
-  .rail { flex-direction: row; overflow-x: auto; }
+  .rail { flex-direction: row; overflow: auto hidden; }
   .rail button { min-width: 60px; }
   .center { height: 56vh; }
   .panel.right { position: static; width: auto; box-shadow: none; }

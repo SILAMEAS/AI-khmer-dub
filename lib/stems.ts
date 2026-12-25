@@ -1,8 +1,8 @@
 /**
  * Bridge to the Python workers, installed by: npm run setup (start.cmd).
  * scripts/separate.py takes the original voices apart from the music and effects, so the dub can remove or lower
- * them on their own; scripts/listen.py recognises speech, faster than whisper.cpp; scripts/speak.py says the Khmer lines in
- * the actors' own voices; scripts/like.py makes a Khmer line sound like the actor, quickly, and tells people apart.
+ * them on their own; scripts/listen.py recognises speech, faster than whisper.cpp;
+ * scripts/like.py makes a Khmer line sound like the actor, quickly, and tells people apart.
  */
 import { fs, fsp, path } from "./rt";
 import { orStop } from "./stop";
@@ -11,7 +11,7 @@ import { MODELS_DIR, ROOT, run, tool } from "./tools";
 const PY_DIR = path.join(ROOT, "py");
 const PYTHON = path.join(PY_DIR, "venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
 const SCRIPT = path.join(ROOT, "scripts", "separate.py"), LISTEN = path.join(ROOT, "scripts", "listen.py");
-const SPEAK = path.join(ROOT, "scripts", "speak.py"), LIKE = path.join(ROOT, "scripts", "like.py");
+const LIKE = path.join(ROOT, "scripts", "like.py");
 
 // .packages.json: written by setup only once the packages installed and load (a half-finished install has none)
 export const separationAvailable = () =>
@@ -21,16 +21,20 @@ export const separationAvailable = () =>
 export const listenAvailable = () => fs.existsSync(PYTHON) && fs.existsSync(LISTEN)
   && fs.existsSync(path.join(MODELS_DIR, "listen", ".ready")) && fs.existsSync(path.join(PY_DIR, "listen"));
 
-/** Recognises the speech of a 16 kHz mono WAV; the answer looks like whisper.cpp's JSON. */
-export const listen = <T>(jd: string, wav: string, language: string, onProgress: (f: number) => void) =>
-  worker<T>("listen", jd, { wav, language }, onProgress, LISTEN, false);
+/** Recognises the speech of a 16 kHz mono WAV; the answer looks like whisper.cpp's JSON. `careful`: slower, for what came back without words. */
+export const listen = <T>(jd: string, wav: string, language: string, careful: boolean, onProgress: (f: number) => void) =>
+  worker<T>("listen", jd, { wav, language, careful }, onProgress, LISTEN, false);
+
+/** Reads the subtitles in the picture (scripts/read.py); there once setup has put its two models in place. */
+const READ = path.join(path.dirname(SCRIPT), "read.py");
+export const readAvailable = () => separationAvailable() && fs.existsSync(READ) && fs.existsSync(path.join(MODELS_DIR, "read", ".ready"));
+export const readPicture = (jd: string, input: string, size: { width: number; height: number }, from: number, to: number,
+                            language: string, onProgress: (f: number) => void) =>
+  worker<{ language: "en" | "zh" | null; lines: [number, number, string][] }>("read", jd,
+    { input, ...size, from, to, language, ffmpeg: tool("ffmpeg") }, onProgress, READ, false);
 
 // models/like/.ready: written by setup only once its files are there, whole, and work
 export const likeAvailable = () => separationAvailable() && fs.existsSync(LIKE) && fs.existsSync(path.join(MODELS_DIR, "like", ".ready"));
-
-// models/speak/.ready: written by setup only once the voice program and its models are there, whole, and it spoke
-export const speakAvailable = () => separationAvailable() && fs.existsSync(SPEAK)
-  && fs.existsSync(path.join(MODELS_DIR, "speak", ".ready")) && fs.existsSync(path.join(PY_DIR, "listen"));
 
 /** How much each phrase and the next one sound like the same person (null: can't be told). */
 export const turns = (jd: string, wav: string, phrases: [number, number][], onProgress: (f: number) => void) =>
@@ -42,14 +46,6 @@ export const soundLike = (jd: string, lines: [number, number, string][], items: 
   worker<object>("like", jd, { vocals: path.join(jd, VOCALS), lines, items }, onProgress, LIKE, false, (l) => {
     const m = l.match(/^DONE (\d+)/);
     if (m) onLine(+m[1]);
-  });
-
-export type SpeakItem = { text: string; start: number; end: number; out: string; seed: number };
-/** Khmer lines in the actors' own voices (vocals.wav has to be there); `onLine`: a line is made, or stayed unclear. */
-export const speak = (jd: string, items: SpeakItem[], onLine: (n: number, clear: boolean) => void) =>
-  worker<{ unclear: number[] }>("speak", jd, { vocals: path.join(jd, VOCALS), items }, () => {}, SPEAK, true, (l) => {
-    const m = l.match(/^(DONE|UNCLEAR) (\d+)/);
-    if (m) onLine(+m[2], m[1] === "DONE");
   });
 
 /** The words said in short sounds (16-bit mono files), "" for a laugh, a cry or a gasp. */

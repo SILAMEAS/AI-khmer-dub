@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Always this folder's models, even when the PC sets its own model folders for other AI apps (otherwise the
@@ -87,7 +88,7 @@ OPENCL = os.path.join(ROOT, "py", "opencl", "OpenCL.dll")
 
 
 def separate_mdx(req):
-    """On the Intel graphics when there are any (faster, and the CPU stays free for the rest), otherwise on the CPU."""
+    """On the Intel graphics when there are any, with the CPU helping (a third less time than alone), otherwise on the CPU."""
     if os.path.exists(OPENCL):
         try:
             import ctypes
@@ -106,11 +107,57 @@ def separate_mdx(req):
     return run_mdx(req, core, "CPU")
 
 
-def run_mdx(req, core, device):
-    import openvino as ov
+class Pool:
+    """
+    The model on the graphics and the CPU at once: each gets the next window as soon as it is free. All from one thread,
+    without callbacks (OpenVINO's threads and Python's could end up waiting for each other for ever).
+    """
 
+    def __init__(self, core, device):
+        model = core.compile_model(MDX_MODEL, device, {"PERFORMANCE_HINT": "THROUGHPUT"})
+        n = model.get_property("OPTIMAL_NUMBER_OF_INFER_REQUESTS")
+        self.main = [model.create_infer_request() for _ in range(n)]
+        self.helper, self.pace, self.rest = None, 0.0, 0
+        if device == "GPU":
+            try:
+                cpu = core.compile_model(MDX_MODEL, "CPU", {"PERFORMANCE_HINT": "LATENCY"})
+                self.helper = cpu.create_infer_request()
+            except Exception as e:  # the graphics alone do it too
+                log(f"The CPU can't help: {e}")
+
+    def run(self, make, count):
+        """The model's answer for make(0) ... make(count - 1)."""
+        results, busy, nxt = [None] * count, {}, 0
+        self.rest = max(0, self.rest - 1)
+        began, by_main = time.time(), 0
+        while nxt < count or busy:
+            for q in [*self.main, *([self.helper] if self.helper else [])]:
+                if q in busy:
+                    k, since, x = busy[q]
+                    if not q.wait_for(0):
+                        continue
+                    results[k] = q.get_output_tensor(0).data.copy()
+                    del busy[q]
+                    if q is self.helper:
+                        # other programs need the CPU: left alone for a few blocks, or everything would wait for it
+                        if self.pace and time.time() - since > self.pace * 5:
+                            self.rest = 5
+                    else:
+                        by_main += 1
+                        self.pace = (time.time() - began) / by_main
+                # (the last few are for the graphics: the CPU would still be at its own when they are done)
+                if nxt < count and (q is not self.helper or not self.rest and count - nxt > 2):
+                    x = make(nxt)
+                    q.start_async({0: x})
+                    busy[q] = nxt, time.time(), x
+                    nxt += 1
+            time.sleep(0.004)
+        return results
+
+
+def run_mdx(req, core, device):
     sr, n_fft, hop, dim_f, dim_t, compensate = 44100, 7680, 1024, 3072, 256, 1.012
-    model = core.compile_model(MDX_MODEL, device, {"PERFORMANCE_HINT": "THROUGHPUT"})
+    pool = Pool(core, device)
     log(f"MDX separation on {device}")
 
     # each 5.9 s window is heard whole, but only its middle (all but n_fft/2 at each edge) is kept
@@ -119,13 +166,10 @@ def run_mdx(req, core, device):
     gen = chunk - 2 * trim
     bins = n_fft // 2 + 1
     window = torch.hann_window(n_fft, periodic=True)
-    per_block = 16  # windows sent at once (~90 s)
+    per_block = 24  # windows sent at once (~2 minutes)
     total = max(1, int(float(req["duration"]) * sr))
 
     read, close, voc_out, bg_out = open_mix(req, sr)
-    queue = ov.AsyncInferQueue(model)
-    results = {}
-    queue.set_callback(lambda r, k: results.__setitem__(k, r.get_output_tensor(0).data.copy()))
 
     buf, eof, done = np.zeros((trim, 2), np.float32), False, 0  # buf[trim + j] is sample done + j
     while True:
@@ -141,12 +185,13 @@ def run_mdx(req, core, device):
         need = n_win * gen + 2 * trim
         if len(buf) < need:
             buf = np.concatenate([buf, np.zeros((need - len(buf), 2), np.float32)])
-        results.clear()
-        for k in range(n_win):
+
+        def spectrum(k):
             x = torch.from_numpy(buf[k * gen: k * gen + chunk].T.copy())
             spec = torch.view_as_real(torch.stft(x, n_fft, hop, window=window, center=True, return_complex=True))
-            queue.start_async({0: spec.permute(0, 3, 1, 2).reshape(1, 4, bins, dim_t)[:, :, :dim_f].numpy()}, k)
-        queue.wait_all()
+            return spec.permute(0, 3, 1, 2).reshape(1, 4, bins, dim_t)[:, :, :dim_f].numpy()
+
+        results = pool.run(spectrum, n_win)
         keep = min(n_win * gen, real)
         voc = np.empty((n_win * gen, 2), np.float32)
         for k in range(n_win):

@@ -1,7 +1,7 @@
 /**
  * Subtitles the video already has (English or Chinese), used instead of listening with Whisper: a subtitle track
  * inside the file (mkv / mp4), or the uploader's own subtitles on the video site (YouTube, Bilibili...).
- * Burned-in subtitles (part of the picture) are not read.
+ * Subtitles that are part of the picture are read by scripts/read.py (pictureSubtitles in lib/pipeline.ts).
  */
 import { fs, fsp, path } from "./rt";
 import { run, tool } from "./tools";

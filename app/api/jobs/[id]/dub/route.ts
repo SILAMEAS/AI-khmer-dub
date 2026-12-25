@@ -9,7 +9,7 @@ export const dynamic = "force-dynamic";
 type Body = {
   voice?: string; match?: boolean; rate?: number; bgMode?: string; burn?: boolean; sub?: unknown; logo?: unknown;
   out?: unknown; mix?: unknown; fx?: unknown; edit?: unknown;
-  segments?: { i: number; km: string; voice?: string; actor?: boolean }[];
+  segments?: { i: number; km: string; voice?: string }[];
 };
 
 /** Generate (or regenerate) the Khmer voice, optionally with edited lines or another voice. */
@@ -44,7 +44,6 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       if (!segs[e.i]) continue;
       segs[e.i].km = String(e.km).trim();
       if (e.voice && Object.hasOwn(VOICES, e.voice)) segs[e.i].voice = e.voice as Voice;
-      if (typeof e.actor === "boolean") segs[e.i].actor = e.actor || undefined;
     }
     saveSegments(jobDir(job.id), segs);
   }

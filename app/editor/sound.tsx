@@ -146,8 +146,8 @@ export function useLiveAudio(p: EngineIn) {
       const t = v.currentTime, now = c.currentTime;
       const keep = bgMode === "duck" && enabled;
       const high = m.music / 100;
-      const low = m.duck >= 0 ? m.duck / 100 : ((stems ? 0.5 : 0.12) * high) / 0.8;
-      const dip = dipAt(iv.current, t, high > 0 ? Math.min(1, low / high) : 0.15);
+      const low = m.duck >= 0 ? m.duck / 100 : (stems ? 1 : 0.15) * high;
+      const dip = dipAt(iv.current, t, Math.min(m.bgm > 0 ? 0.6 : 1, high > 0 ? low / high : 0.15));
       const { o, k } = partsAt(m.parts, t);
       const set = (g: GainNode | undefined | null, val: number) => g?.gain.setTargetAtTime(val, now, 0.04);
       const ch = chains.current;
@@ -266,7 +266,7 @@ export function SoundSources({ value: m, onChange, bgMode, onBgMode, canSplit, b
         <label className="f">Original voices (the Chinese / English speech)</label>
         <div className="seg-btns">
           <button type="button" className={!split ? "on" : ""} onClick={() => set({ split: false })}
-            title="Kept in the original sound, lowered while the Khmer speaks">Lower</button>
+            title="The Chinese / English speech stays in the video, lowered while the Khmer speaks">Keep, lower</button>
           <button type="button" className={split && !m.voices ? "on" : ""} disabled={!canSplit}
             onClick={() => set({ split: true, voices: 0 })}>Remove</button>
           <button type="button" className={split && m.voices > 0 ? "on" : ""} disabled={!canSplit}
@@ -277,7 +277,8 @@ export function SoundSources({ value: m, onChange, bgMode, onBgMode, canSplit, b
             <input type="range" min={5} max={100} step={5} value={m.voices} onChange={(e) => set({ voices: +e.target.value })} /><b>{m.voices}%</b></label>
         )}
         {!canSplit ? <small className="note">Removing them needs the voice separation (close the app and run start.cmd); until then they can only be lowered.</small>
-          : split && <StemStatus stems={stems} onRetry={onRetry} />}
+          : !split ? <small className="note">⚠ The original speech can still be heard. Choose Remove to take it out; music and effects stay.</small>
+          : <StemStatus stems={stems} onRetry={onRetry} />}
         <label className="slider-row"><span>{split ? "Music & effects" : "Original sound"}</span>
           <input type="range" min={0} max={100} step={5} value={m.music} onChange={(e) => set({ music: +e.target.value })} /><b>{m.music}%</b></label>
         <label className="slider-row"><span>…while someone speaks</span>
