@@ -29,7 +29,7 @@ Upload a Chinese or English video (or paste a link) and get back:
 - ⚡ **subtitles the video already has** (an English or Chinese track in the file, or the uploader's subtitles on
   YouTube / Bilibili …) are used as they are instead of listening with Whisper – much faster. Chinese or English
   subtitles that are **part of the picture** are found and read too (PP-OCRv6), and used when they cover at least 80% of the
-  speech; *Get the words from: Always the speech* turns all of this off. With 🎭 auto, 👦 boy or 👧 girl the voices are separated from the music in the
+  speech (one or more rows; also English ones under Chinese speech); *Get the words from: Always the speech* turns all of this off. With 🎭 auto, 👦 boy or 👧 girl the voices are separated from the music in the
   background, so the Khmer voice is ready without waiting for it
 
 ---

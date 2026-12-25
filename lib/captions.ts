@@ -105,7 +105,8 @@ async function online(jd: string): Promise<Found[]> {
   const dir = path.join(jd, CAPTIONS_DIR);
   if (!fs.existsSync(dir)) return [];
   const found: Found[] = [];
-  for (const n of fs.readdirSync(dir).filter((n) => /\.(srt|vtt)$/i.test(n))) {
+  // (not those a site made by machine, "en-auto": they are its own speech recognition, languages mixed and lines missing)
+  for (const n of fs.readdirSync(dir).filter((n) => /\.(srt|vtt)$/i.test(n) && !/[.-]auto[^.]*\.\w+$/i.test(n))) {
     const cues = parseSubs(await fsp.readFile(path.join(dir, n), "utf8"));
     const language = detect(cues);
     if (language) found.push({ cues, language, from: `the ${language === "zh" ? "Chinese" : "English"} subtitles on the video page` });
@@ -114,19 +115,15 @@ async function online(jd: string): Promise<Found[]> {
 }
 
 /**
- * The best subtitles the video has: in the chosen original language when one was chosen, otherwise English
- * (it translates to Khmer best), then Chinese. null when there are none: Whisper listens instead.
+ * The best subtitles the video has: in the chosen original language when there are any, otherwise English
+ * (it translates to Khmer best), then Chinese: a Chinese film with English subtitles needs no listening either. null when there are none: Whisper listens instead.
  */
 export async function findCaptions(file: string, jd: string, sourceLang: string,
                                    trim?: { from: number; to: number }): Promise<Captions | null> {
   const found = [...await embedded(file, jd).catch(() => []), ...await online(jd)]
     .map((f) => ({ ...f, cues: trim ? shift(f.cues, trim.from, trim.to) : f.cues }))
     .filter((f) => f.cues.length >= MIN_CUES);
-  if (sourceLang === "en" || sourceLang === "zh") {
-    const pick = found.filter((f) => f.language === sourceLang).sort((a, b) => b.cues.length - a.cues.length)[0];
-    return pick ? { lines: pick.cues, language: pick.language, from: pick.from } : null;
-  }
-  const rank = (f: Found) => (f.language === "en" ? 0 : 1);
+  const rank = (f: Found) => (f.language === (sourceLang === "zh" ? "zh" : "en") ? 0 : 1);
   const pick = found.sort((a, b) => rank(a) - rank(b) || b.cues.length - a.cues.length)[0];
   return pick ? { lines: pick.cues, language: pick.language, from: pick.from } : null;
 }

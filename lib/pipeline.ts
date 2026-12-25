@@ -535,7 +535,9 @@ function glue(lines: RawLine[], alike: (number | null)[] = [], shown = false): S
     const prev = segs[segs.length - 1];
     if (prev && (alike[k - 1] ?? 1) >= OTHER_PERSON && !/[.?!。？！…]$/.test(prev.text) && l.start - prev.end < gap
         && l.end - prev.start < longest) {
-      prev.text += (chinese ? "，" : /[一-鿿]$/.test(prev.text) ? "" : " ") + l.text;
+      prev.text += (chinese ? "，" : /[一-鿿]$/.test(prev.text) ? ""
+        // (English ones often have no full stops: a new sentence shows by its capital letter)
+        : shown && !marked && /[a-z]$/i.test(prev.text) && /^[A-Z]/.test(l.text) ? ". " : " ") + l.text;
       prev.end = l.end;
     } else {
       segs.push({ start: l.start, end: l.end, text: l.text, km: "" });

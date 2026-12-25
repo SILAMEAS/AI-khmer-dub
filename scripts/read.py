@@ -153,15 +153,14 @@ def kind(text):
 
 # ---------------------------------------------------------------- where the subtitles are
 
-def find(req, reader):
-    """The rows (y, height in pixels of the video) of the subtitles in the wanted language, or None."""
-    w, h, a, b = req["width"], req["height"], req["from"], req["to"]
+def sight(req, reader, times, white=None):
+    """The rows of text at some moments: [(moment, top, bottom, text, how sure, language, middle 0..1)], and are they white?"""
+    w, h = req["width"], req["height"]
     top = h // 2
     fw = min(w, 960) // 32 * 32
     fh = max(32, round((h - top) * fw / w / 32) * 32)
 
-    def look(n):
-        t = a + (b - a) * (0.03 + 0.94 * (n + 0.5) / LOOKS)
+    def look(t):
         raw = subprocess.run(ffmpeg(req, "-ss", f"{t:.2f}", "-i", req["input"], "-frames:v", "1", "-an", "-vf",
                                     f"crop=iw:{h - top}:0:{top}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"),
                              stdout=subprocess.PIPE).stdout
@@ -184,11 +183,12 @@ def find(req, reader):
         return found
 
     with ThreadPoolExecutor(4) as pool:
-        pictures = [x for x in pool.map(look, range(LOOKS)) if x]
+        pictures = [x for x in pool.map(look, times) if x]
     marks = reader.letters([small for _, small in pictures])
     seen = [(n, *row) for n, ((x, _), p) in enumerate(zip(pictures, marks)) for row in text(x, p)]
     # white letters: every colour is bright in them, in a coloured picture behind them at least one is dark
-    white = np.median([np.percentile(x.min(2), 99) - np.percentile(x.max(2), 99) for *_, x in seen]) > -45 if seen else True
+    if white is None:
+        white = np.median([np.percentile(x.min(2), 99) - np.percentile(x.max(2), 99) for *_, x in seen]) > -45 if seen else True
     strips, middles = [], []
     for _, y0, y1, x in seen:
         s = tall(x.min(2) if white else x.max(2))
@@ -196,7 +196,13 @@ def find(req, reader):
         middles.append((c[0] + c[1]) / 2 / s.shape[1] if c else 0)
         strips.append(s[:, c[0]:c[1]] if c else None)
     said = reader.read(strips)
-    lines = [(n, y0, y1, t, p, kind(t), m) for (n, y0, y1, _), (t, p, *_), m in zip(seen, said, middles) if p > 0.6 and kind(t)]
+    return [(n, y0, y1, t, p, kind(t), m) for (n, y0, y1, _), (t, p, *_), m in zip(seen, said, middles) if p > 0.6 and kind(t)], white
+
+
+def find(req, reader):
+    """The subtitles: (language, top, bottom of their main row, centred?, white?, their other rows), or None."""
+    a, b = req["from"], req["to"]
+    lines, white = sight(req, reader, [a + (b - a) * (0.03 + 0.94 * (n + 0.5) / LOOKS) for n in range(LOOKS)])
     best = {}
     for lang in ("zh", "en"):
         mine = [x for x in lines if x[5] == lang]
@@ -212,12 +218,30 @@ def find(req, reader):
                                   float(np.median([abs(x[6] - 0.5) for x in same])))
     print("FOUND", json.dumps(best), flush=True)
     want = req["language"]
-    if want in ("zh", "en"):
-        pick = want if want in best else None
-    else:  # English translates to Khmer best - when it is large enough to be read without mistakes
-        pick = "en" if "en" in best and ("zh" not in best or best["en"][3] >= 0.95 and best["en"][2] - best["en"][1] >= 24) else "zh" if "zh" in best else None
-    # in the middle of the picture (nearly always so)?
-    return pick and (pick, best[pick][1], best[pick][2], abs(best[pick][4] - 0.5) < 0.02 and best[pick][5] < 0.04, white)
+    # English translates to Khmer best - when it is large enough to be read without mistakes
+    clear = "en" in best and best["en"][3] >= 0.95 and best["en"][2] - best["en"][1] >= 24
+    order = ["zh", "en"] if want == "zh" or want != "en" and not clear else ["en", "zh"]
+    pick = next((k for k in order if k in best), None)  # (subtitles in the other language are better than none)
+    if not pick:
+        return None
+    _, y0, y1, _, middle, off = best[pick]
+    centred = abs(middle - 0.5) < 0.02 and off < 0.04  # in the middle of the picture (nearly always so)?
+    return pick, y0, y1, centred, white, others(lines, pick, y0, y1, centred)
+
+
+def others(lines, lang, y0, y1, centred, enough=2):
+    """The middles of further rows, for subtitles too long for one: [y, ...]."""
+    high, main, groups = y1 - y0, (y0 + y1) / 2, []
+    for n, u0, u1, text, sure, k, m in lines:
+        mid = (u0 + u1) / 2
+        if k == lang and sure > 0.8 and 0.35 < abs(mid - main) / high < 2.6 and 0.6 < (u1 - u0) / high < 1.6 and (not centred or abs(m - 0.5) < 0.06):
+            g = next((g for g in groups if abs(np.median([x[0] for x in g]) - mid) < high * 0.3), None)
+            if g is None:
+                groups.append(g := [])
+            g.append((mid, n, text))
+    # (always the same words: a watermark)
+    return [float(np.median([x[0] for x in g])) for g in groups
+            if len({x[1] for x in g}) >= enough and len({x[2] for x in g}) > len(g) * 0.6]
 
 
 def tall(x):
@@ -242,15 +266,12 @@ def cmd_read(req):
     print(f"LOOKED {time.time() - began:.1f}", flush=True)
     if not where:
         return {"language": None, "lines": []}
-    lang, y0, y1, centred, white = where
-    pad = (y1 - y0) * 0.08
-    y0, y1 = max(0, int(y0 - pad)), min(req["height"], int(np.ceil(y1 + pad)))
-    wide = max(64, round(req["width"] * HIGH / (y1 - y0) / 2) * 2)
+    lang, top, bottom, centred, white, more = where
+    pad = (bottom - top) * 0.08
+    y0, y1 = max(0, int(top - pad)), min(req["height"], int(np.ceil(bottom + pad)))
+    high, main = y1 - y0, (y0 + y1) / 2
+    wide = max(64, round(req["width"] * HIGH / high / 2) * 2)
     length = req["to"] - req["from"]
-    dec = subprocess.Popen(ffmpeg(req, "-ss", f"{req['from']:.3f}", "-i", req["input"], "-t", f"{length:.3f}", "-an", "-sn", "-vf",
-                                  f"fps={FPS}:start_time=0,crop=iw:{y1 - y0}:0:{y0}:exact=1,scale={wide}:{HIGH}:flags=bicubic",
-                                  "-f", "rawvideo", "-pix_fmt", "rgb24", "-"), stdout=subprocess.PIPE)
-    said = []  # (first look, last look, text, how sure)
 
     def cut(x, c):
         """The part of a strip with the text; as far to the left of the middle as to the right when it is centred there."""
@@ -264,13 +285,14 @@ def cmd_read(req):
     def good(r, strip):
         """How far a reading can be trusted (0: not at all)."""
         text, sure, x0, x1 = r
-        if not re.search(r"[\u3400-\u9fff]" if lang == "zh" else r"[A-Za-z]{2}|\bI\b", text):
+        han = re.search(r"[\u3400-\u9fff]", text)
+        if not han if lang == "zh" else han or not re.search(r"[A-Za-z]{2}|\bI\b", text):
             return 0
         if centred and abs((x0 + x1) / 2 - strip.shape[1] / 2) > HIGH * 0.8:
             return 0  # subtitles stand in the middle, this doesn't: something in the picture
         return sure
 
-    def words(runs):
+    def words(runs, said):
         """Reads some subtitles: [first look, last look, looks of it]."""
         def clear(x):
             """Where the text is by its strokes alone, when nothing else in the strip looks like letters."""
@@ -295,43 +317,69 @@ def cmd_read(req):
                 sure[n][r[0]] = max(g, sure[n].get(r[0], 0))
         said.extend((a, b, w, u) for (a, b, _), w, u in zip(runs, worth, sure) if w)
 
-    runs, before, n, last, busy = [], None, 0, 0.0, None
-    size = wide * HIGH * 3
-    with ThreadPoolExecutor(1) as behind:  # read while the next part of the video is looked through
-        while True:
-            raw = dec.stdout.read(size)
-            if len(raw) < size:
-                break
-            x = np.frombuffer(raw, np.uint8).reshape(HIGH, wide, 3)
-            low = x.min(2) if white else x.max(2)
-            m = strokes(low)
-            ink = int(m.sum())
-            if ink < HIGH * 1.5:
-                before = None
-            else:
-                # the same strokes as in the look before: the same subtitle (at most 2 s: a change on a bright picture can hide)
-                if before is not None and int((m & before).sum()) >= 0.55 * max(ink, int(before.sum())) and n - runs[-1][0] < 2 * FPS:
-                    runs[-1][1] = n
-                    if len(runs[-1][2]) < 3:
-                        runs[-1][2].append(x)
-                else:
-                    if len(runs) >= 64:  # a few at a time: a film's worth of them would fill the memory
-                        if busy:
-                            busy.result()
-                        busy = behind.submit(words, runs)
-                        runs = []
-                    runs.append([n, n, [x]])
-                before = m
-            n += 1
-            if time.time() - last > 0.5:
-                last = time.time()
-                print(f"PROGRESS {int(min(n / FPS, length * 0.99))} {max(1, int(length))}", flush=True)
-        if busy:
-            busy.result()
-        words(runs)
-    dec.wait()
-    print(f"READ {time.time() - began:.1f}", flush=True)
+    def scan(middles):
+        """Goes through the video once and reads the rows with these middles: for each the subtitles in it, one after another."""
+        tops = [min(req["height"] - high, max(0, round(m - high / 2))) for m in middles]
+        parts = [f"crop=iw:{high}:0:{y}:exact=1,scale={wide}:{HIGH}:flags=bicubic" for y in tops]
+        k = len(parts)
+        graph = f"fps={FPS}:start_time=0," + (parts[0] if k == 1 else f"split={k}" + "".join(f"[a{i}]" for i in range(k)) + ";" + "".join(
+            f"[a{i}]{p}[b{i}];" for i, p in enumerate(parts)) + "".join(f"[b{i}]" for i in range(k)) + f"vstack=inputs={k}")
+        dec = subprocess.Popen(ffmpeg(req, "-ss", f"{req['from']:.3f}", "-i", req["input"], "-t", f"{length:.3f}", "-an", "-sn", "-vf",
+                                      graph, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"), stdout=subprocess.PIPE)
+        said = [[] for _ in parts]  # for each row: (first look, last look, {reading: weight}, {reading: how sure})
+        rows = [{"runs": [], "before": None} for _ in parts]
+        n, last, busy, size = 0, 0.0, None, wide * HIGH * 3
+        with ThreadPoolExecutor(1) as behind:  # read while the next part of the video is looked through
+            while True:
+                raw = dec.stdout.read(size * k)
+                if len(raw) < size * k:
+                    break
+                for i, row in enumerate(rows):
+                    x = np.frombuffer(raw, np.uint8, size, i * size).reshape(HIGH, wide, 3)
+                    m = strokes(x.min(2) if white else x.max(2))
+                    ink, before, runs = int(m.sum()), row["before"], row["runs"]
+                    if ink < HIGH * 1.5:
+                        row["before"] = None
+                        continue
+                    # the same strokes as in the look before: the same subtitle (at most 2 s: a change on a bright picture can hide)
+                    if before is not None and int((m & before).sum()) >= 0.55 * max(ink, int(before.sum())) and n - runs[-1][0] < 2 * FPS:
+                        runs[-1][1] = n
+                        if len(runs[-1][2]) < 3:
+                            runs[-1][2].append(x.copy())
+                    else:
+                        if len(runs) >= 64:  # a few at a time: a film's worth of them would fill the memory
+                            if busy:
+                                busy.result()
+                            busy = behind.submit(words, runs, said[i])
+                            runs = row["runs"] = []
+                        runs.append([n, n, [x.copy()]])
+                    row["before"] = m
+                n += 1
+                if time.time() - last > 0.5:
+                    last = time.time()
+                    print(f"PROGRESS {int(min(n / FPS, length * 0.99))} {max(1, int(length))}", flush=True)
+            if busy:
+                busy.result()
+            for i, row in enumerate(rows):
+                words(row["runs"], said[i])
+        dec.wait()
+        return [whole(x) for x in said]
 
+    rows = scan([main, *more])
+    print(f"READ {time.time() - began:.1f}", flush=True)
+    # The longest subtitles are the ones that need another row: is there one the first looks did not show?
+    longest = sorted(rows[0], key=lambda x: -len(x[2]))[:LOOKS]
+    again, _ = sight(req, reader, sorted(req["from"] + (a + b) / 2 for a, b, _ in longest), white)
+    new = [y for y in others(again, lang, top, bottom, centred) if all(abs(y - m) > high * 0.3 for m in more)]
+    if new:
+        rows += scan(new)
+        more = more + new
+    print(f"ROWS {1 + len(more)} {time.time() - began:.1f}", flush=True)
+    return {"language": lang, "lines": together(rows, [main, *more], high, lang)}
+
+
+def whole(said):
+    """The readings of one row, put together into its subtitles: [start, end, text]."""
     lines = []  # [first look, last look, {reading: how much speaks for it}, {reading: how sure}]
     best = lambda w: max(w, key=w.get)
     for a, b, w, u in said:
@@ -352,7 +400,36 @@ def cmd_read(req):
         # a flash of one look, or a lone letter that is not quite clear, is no subtitle that anyone could read
         if u[text] > 0.75 and (n > 1 or u[text] > 0.93) and (len(text) > 1 or u[text] > 0.95 and n > 1):
             out.append([round(a / FPS, 2), round((b + 1) / FPS, 2), text])
-    return {"language": lang, "lines": out}
+    return out
+
+
+def together(rows, middles, high, lang):
+    """
+    Subtitles of more than one row. A second row is above or below the main one; or, when they are centred in height, a
+    subtitle of two rows has them half a row above and below it (and the main row then showed two halves).
+    """
+    def overlap(x, y):
+        return max(0.0, min(x[1], y[1]) - max(x[0], y[0])) / max(0.01, min(x[1] - x[0], y[1] - y[0]))
+
+    main, y = [[a, b, {middles[0]: t}] for a, b, t in rows[0]], middles[0]
+    halves = [(m, r) for m, r in zip(middles[1:], rows[1:]) if abs(m - y) < high * 0.7]
+    for up, over in halves:
+        for down, under in halves:
+            if not high * 0.8 < down - up < high * 1.6:
+                continue
+            for x in over:
+                z = max(under, key=lambda z: overlap(x, z), default=None)
+                if z and overlap(x, z) > 0.5:
+                    pair = [min(x[0], z[0]), max(x[1], z[1]), {up: x[2], down: z[2]}]
+                    main = [c for c in main if overlap(c, pair) < 0.5] + [pair]
+    for m, row in zip(middles[1:], rows[1:]):
+        if abs(m - y) < high * 0.7:
+            continue
+        for x in row:
+            c = max(main, key=lambda c: overlap(c, x), default=None)
+            if c and overlap(c, x) > 0.5 and x[2] not in c[2].values():
+                c[2][m] = c[2][m] + (" " if lang == "en" else "") + x[2] if m in c[2] else x[2]
+    return [[a, b, (" " if lang == "en" else "").join(t[m] for m in sorted(t))] for a, b, t in sorted(main, key=lambda c: c[0])]
 
 
 def part(a, b):

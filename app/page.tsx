@@ -32,7 +32,7 @@ const TABS: [Tab, string, string][] = [
 /** Tabs about the voice and subtitles: not for a project that is only edited. */
 const DUB_TABS: Tab[] = ["voice", "captions"];
 const STEPS: [string, string][] = [
-  ["download", "Download"], ["extract", "Audio"], ["transcribe", "Speech→text"], ["separate", "Voices/music"], ["analyze", "Speakers"],
+  ["download", "Download"], ["extract", "Audio"], ["transcribe", "Get words"], ["separate", "Voices/music"], ["analyze", "Speakers"],
   ["translate", "Translate"], ["review", "Review"], ["tts", "Khmer voice"], ["mix", "Mix"], ["mux", "Video"], ["done", "Done"],
 ];
 const DOWNLOADS: [string, string, string][] = [
@@ -559,7 +559,10 @@ export default function Studio() {
       if (openId.current === id) setSegs((ss) => ss && ss.map((x, k) => (k === line && x.km === was ? { ...x, km } : x)));
     } catch (e) { setErr(`Line ${line + 1}: ${(e as Error).message}`); } finally { setTranslating(null); }
   }
-  const stageName = STEPS.find(([k]) => k === job?.stage)?.[1];
+  // the step that gets the words says how, once that is known
+  const stepName = (k: string, label: string) => k !== "transcribe" ? label
+    : job?.words === "speech" ? "Speech→text" : job?.words === "subtitles" || job?.meta?.captions ? "Subtitles" : label;
+  const stageName = STEPS.filter(([k]) => k === job?.stage).map(([k, label]) => stepName(k, label))[0];
   const errorTitle = job?.message === "Stopped" ? "Stopped" : stageName && job?.stage !== "done" ? `“${stageName}” failed` : "Something went wrong";
   const advice = job?.status === "error" && job.error ? adviceFor(job.error) : null;
 
@@ -817,7 +820,7 @@ export default function Studio() {
                     <option value="auto">Subtitles if the video has them (fast)</option><option value="listen">Always the speech</option>
                   </select>
                   <small className="note">{textFrom === "listen" ? "Subtitles in the video are not looked at."
-                    : `Chinese or English subtitles ${canRead ? "in the file or in the picture" : "in the file"} are used when they are complete. Without them the speech is recognised.`}</small>
+                    : `Chinese or English subtitles ${canRead ? "in the file or in the picture" : "in the file"} are used when they are complete, also when the speech is in the other language. Without them the speech is recognised.`}</small>
                   <label className="f">Recognition quality</label>
                   <select value={quality} onChange={(e) => setQuality(e.target.value)}>
                     <option value="best">Best (large-v3-turbo)</option><option value="balanced">Balanced (medium)</option><option value="fast">Fast (small)</option>
@@ -918,7 +921,7 @@ export default function Studio() {
           <div className="steps">
             {STEPS.filter(([k]) => k === "done" || overall.steps.includes(k) || k === job.stage).map(([k, label]) => {
               const i = STEPS.findIndex((x) => x[0] === k), cur = STEPS.findIndex((x) => x[0] === job.stage);
-              return <span key={k} className={job.status === "done" || i < cur ? "done" : i === cur ? (job.status === "error" ? "bad" : "cur") : ""}>{label}</span>;
+              return <span key={k} className={job.status === "done" || i < cur ? "done" : i === cur ? (job.status === "error" ? "bad" : "cur") : ""}>{stepName(k, label)}</span>;
             })}
           </div>
           {job.opts.trim && <small className="note">Cut: {clock(job.opts.trim.from)} – {job.opts.trim.to ? clock(job.opts.trim.to) : "end"}</small>}

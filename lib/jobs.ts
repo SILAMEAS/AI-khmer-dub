@@ -23,6 +23,7 @@ export type Job = {
   action?: "prepare" | "voices" | "export"; // what it did last: "Try again" does that once more
   voiceWarning?: string; // some lines have no Khmer voice: the editor offers to make only those
   timings?: Record<string, number>; // seconds spent per stage
+  words?: "subtitles" | "speech"; // where its words come from, once that is known
 };
 
 // Kept on globalThis so all route bundles (and dev hot reloads) share one queue.
@@ -81,6 +82,11 @@ const reporter = (job: Job) => {
     current = stage;
     since = now;
     Object.assign(job, { stage, progress: Math.round(frac * 1000) / 1000, message });
+    if (stage === "transcribe") {
+      if (/^Looking for subtitles/.test(message)) job.words = undefined;
+      else if (/^(Reading|Using) .*subtitle/.test(message)) job.words = "subtitles";
+      else if (/^(Finding where people|Recognising|Listening)/.test(message)) job.words = "speech";
+    }
   };
 };
 

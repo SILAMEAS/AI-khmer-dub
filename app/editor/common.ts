@@ -57,6 +57,7 @@ export type Job = {
   task?: { name: "separate"; progress: number; message: string }; // runs in the background, the editor stays usable
   taskError?: string;
   action?: "prepare" | "voices" | "export"; // what it did last
+  words?: "subtitles" | "speech"; // where its words come from, once that is known
   voiceWarning?: string; // lines without a Khmer voice
   issues?: Issue[]; // lines with a problem, each with its reason (only with the single project)
 };
